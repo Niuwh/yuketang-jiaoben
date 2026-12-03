@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         雨课堂刷课助手
 // @namespace    http://tampermonkey.net/
-// @version      3.1.5
+// @version      3.1.6
 // @description  针对雨课堂视频进行自动播放，配置AI自动答题
 // @author       风之子
 // @license      GPL3
@@ -30,7 +30,7 @@
 
   // ---- 脚本配置，用户可修改 ----
   const Config = {
-    version: '3.1.5',     // 版本号
+    version: '3.1.6',     // 版本号
     playbackRate: 2,      // 视频播放倍速
     pptInterval: 3000,    // ppt翻页间隔
     storageKeys: {        // 使用者勿动
@@ -1935,7 +1935,7 @@ ${ocrText}
           if (Session.isStopped()) return;
           panel.log('当前课件已逐页处理完成，返回目录页');
           this.updateProgress(this.outside + 1, 0);
-          history.back();
+          this.returnToCatalog();
           await Utils.sleep(1000);
           return;
         }
@@ -1945,7 +1945,7 @@ ${ocrText}
           if (Session.isStopped()) return;
           if (pr.done) {
             panel.log('当前课件已翻完，返回目录页');
-            history.back();
+            this.returnToCatalog();
             await Utils.sleep(1000);
           } else {
             panel.log('⚠️ 当前课件未翻完，已停止');
@@ -2391,6 +2391,9 @@ ${ocrText}
         return;
       }
       course.click();
+      // 课件可能在新标签页打开：当前页失去可见性说明已交给新页面，直接返回，
+      // 否则会在目录页上执行 history.back()，把目录页退掉，导致找不到下一个课件
+      if (await this.waitForExternalHandoff(1500)) return;
       await Utils.sleep(3000);
 
       // 检测"查看课件"按钮（课件概况页专用）
@@ -2413,7 +2416,7 @@ ${ocrText}
           this.shouldStop = true;
           return;
         }
-        history.back();
+        this.returnToCatalog();
         await Utils.sleep(1000);
         return;
       }
@@ -2433,7 +2436,7 @@ ${ocrText}
           this.shouldStop = true;
           return;
         }
-        history.back();
+        this.returnToCatalog();
         await Utils.sleep(1000);
         return;
       }
@@ -2477,8 +2480,29 @@ ${ocrText}
         this.shouldStop = true;
         return;
       }
-      history.back();
+      this.returnToCatalog();
       await Utils.sleep(1000);
+    }
+
+    // 返回课程目录页：优先用 pendingAutoStart 里记录的 returnUrl，
+    // 不盲依赖 history 栈（课件在新标签打开时，当前页的 history 里没有目录页）
+    returnToCatalog() {
+      const pending = Store.getPendingAutoStart();
+      if (pending?.returnUrl) {
+        panel.log('返回课程目录页…');
+        location.href = pending.returnUrl;
+        return;
+      }
+      if (history.length > 1) {
+        history.back();
+        return;
+      }
+      if (pending?.classroomId) {
+        panel.log('返回课程目录页（按 classroomId）…');
+        location.href = `/v2/web/studentLog/${pending.classroomId}`;
+        return;
+      }
+      history.back();
     }
 
     // PPT 逐页扫描：每翻一页就地判断「课页 / 视频页」
