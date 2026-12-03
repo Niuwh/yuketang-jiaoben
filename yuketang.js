@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         雨课堂刷课助手
 // @namespace    http://tampermonkey.net/
-// @version      3.1.6
+// @version      3.1.7
 // @description  针对雨课堂视频进行自动播放，配置AI自动答题
 // @author       风之子
 // @license      GPL3
@@ -30,7 +30,7 @@
 
   // ---- 脚本配置，用户可修改 ----
   const Config = {
-    version: '3.1.6',     // 版本号
+    version: '3.1.7',     // 版本号
     playbackRate: 2,      // 视频播放倍速
     pptInterval: 3000,    // ppt翻页间隔
     storageKeys: {        // 使用者勿动
@@ -2524,15 +2524,15 @@ ${ocrText}
       if (!sw || !sw.slides || !sw.slides.length) return false;
       const total = sw.slides.length;
       panel.log(`课件共 ${total} 页，开始逐页扫描（课页停 3 秒，视频页播完）`);
+      const pendingPages = [];
 
       for (let i = 0; i < total; i++) {
         if (Session.isStopped()) return true;
-        try {
-          sw.slideTo(i, 0);
-        } catch (_) {
-          try { sw.slideTo(i); } catch (e) { /* 忽略 */ }
-        }
-        await Utils.sleep(1500);
+        const goTo = async () => {
+          try { sw.slideTo(i, 0); } catch (_) { try { sw.slideTo(i); } catch (e) { /* 忽略 */ } }
+          await Utils.sleep(1500);
+        };
+        await goTo();
 
         const active = main.querySelector('.swiper-slide-active');
         const vb = active?.querySelector('.video-box');
@@ -2543,52 +2543,78 @@ ${ocrText}
           await Utils.sleep(Config.pptInterval);
           continue;
         }
-        if (/已完成/.test(vbText)) {
-          panel.log(`第 ${i + 1}/${total} 页：视频已完成，跳过`);
+        if (!/未观看/.test(vbText)) {
+          panel.log(`第 ${i + 1}/${total} 页：已完成（${vbText || '无标记'}），跳过`);
           continue;
         }
 
-        panel.log(`第 ${i + 1}/${total} 页：检测到视频，开始播放`);
-        vb.click();
-        const got = await Utils.poll(() => Boolean(document.querySelector('video')), { interval: 500, timeout: 15000 });
-        if (!got) {
-          panel.log(`第 ${i + 1} 页：点击后未出现 video 元素，跳过`);
-          continue;
+        // 每页最多播 2 次：播完先等服务端记账，再回查该页是否还标「未观看」
+        // 服务端按真实播放时长记账，且记账有延迟，播完立刻切页会偶发漏记
+        let ok = false;
+        for (let attempt = 1; attempt <= 2 && !ok; attempt++) {
+          if (Session.isStopped()) return true;
+          if (attempt > 1) {
+            panel.log(`第 ${i + 1}/${total} 页：上次未记账，重播（第 ${attempt} 次）`);
+            await goTo();
+          }
+          panel.log(`第 ${i + 1}/${total} 页：检测到视频，开始播放（第 ${attempt} 次）`);
+          const curVb = main.querySelector('.swiper-slide-active')?.querySelector('.video-box');
+          if (!curVb) break;
+          curVb.click();
+
+          const got = await Utils.poll(() => Boolean(document.querySelector('video')), { interval: 500, timeout: 20000 });
+          if (!got) { panel.log(`第 ${i + 1} 页：点击后未出现 video 元素`); continue; }
+          await Utils.sleep(600);
+          const v = document.querySelector('video');
+          if (!v) { panel.log(`第 ${i + 1} 页：video 元素消失`); continue; }
+
+          // 先静音再播：未静音时 play() 会被自动播放策略拒绝，表现为一直 paused
+          v.muted = true;
+          Player.applySpeed(v, false);        // 只设倍速，不自动播放
+          const stopPause = Player.blockPause(v);  // 装暂停拦截并启动播放（失败自动重试）
+
+          // 保活：页面会反复把 muted / playbackRate 重置回去并把播放暂停，每秒拉回
+          const targetRate = Store.getRateConf().targetRate;
+          const keepAlive = setInterval(() => {
+            if (Session.isStopped()) return;
+            const cur = document.querySelector('video');
+            if (!cur || cur.ended) return;
+            if (!cur.muted) cur.muted = true;
+            if (Math.abs(cur.playbackRate - targetRate) > 0.01) cur.playbackRate = targetRate;
+            if (cur.paused) cur.play().catch(() => { });
+          }, 1000);
+
+          const bounded = document.querySelector('video');
+          const ddl = await Utils.getDDL();
+          await Utils.poll(() => {
+            Utils.dismissPopups();
+            const cur = document.querySelector('video');
+            if (!cur) return true;                        // 播放器被关掉
+            if (bounded && cur !== bounded) return true;  // 已自动切到下一个视频
+            return cur.ended || (cur.duration > 0 && cur.currentTime >= cur.duration - 0.3);
+          }, { interval: 2000, timeout: ddl });
+
+          clearInterval(keepAlive);
+          stopPause();
+          panel.log(`第 ${i + 1} 页视频播放结束，等待服务端记账…`);
+          await Utils.sleep(8000);
+
+          // 回查该页状态：不再含「未观看」才算真的记账成功
+          await goTo();
+          const afterVb = main.querySelector('.swiper-slide-active')?.querySelector('.video-box');
+          const afterText = (afterVb?.innerText || '').trim();
+          ok = !/未观看/.test(afterText);
+          if (!ok) panel.log(`第 ${i + 1} 页仍显示「${afterText || '无标记'}」`);
         }
-        await Utils.sleep(600);
-        const v = document.querySelector('video');
-        if (!v) {
-          panel.log(`第 ${i + 1} 页：video 元素消失，跳过`);
-          continue;
+        if (!ok) {
+          pendingPages.push(i + 1);
+          panel.log(`⚠️ 第 ${i + 1} 页重试 2 次仍未记账，先记入待补清单`);
         }
-        // 先静音再播：未静音时 play() 会被自动播放策略拒绝，表现为一直 paused
-        v.muted = true;
-        Player.applySpeed(v, false);        // 只设倍速，不自动播放
-        const stopPause = Player.blockPause(v);  // 装暂停拦截并启动播放（失败自动重试）
-
-        // 保活：页面会反复把 muted / playbackRate 重置回去，并把播放暂停，
-        // 每秒拉回一次，直到本页视频结束
-        const targetRate = Store.getRateConf().targetRate;
-        const keepAlive = setInterval(() => {
-          if (Session.isStopped()) return;
-          const cur = document.querySelector('video');
-          if (!cur || cur.ended) return;
-          if (!cur.muted) cur.muted = true;
-          if (Math.abs(cur.playbackRate - targetRate) > 0.01) cur.playbackRate = targetRate;
-          if (cur.paused) cur.play().catch(() => { });
-        }, 1000);
-
-        const ddl = await Utils.getDDL();
-        await Utils.poll(() => {
-          Utils.dismissPopups();
-          const cur = document.querySelector('video');
-          if (!cur) return true;   // 播放器被关掉也视为本页结束
-          return cur.ended || (cur.duration > 0 && cur.currentTime >= cur.duration - 1.5);
-        }, { interval: 3000, timeout: ddl });
-
-        clearInterval(keepAlive);
-        stopPause();
-        panel.log(`第 ${i + 1} 页视频播放结束`);
+      }
+      if (pendingPages.length) {
+        panel.log(`第一轮结束，未记账的页：第 ${pendingPages.join('、')} 页。再点一次「开始刷课」会自动跳过已完成的，只补这些页`);
+      } else {
+        panel.log('全部页面处理完毕，均已记账 ✅');
       }
       return true;
     }
