@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         雨课堂刷课助手
 // @namespace    http://tampermonkey.net/
-// @version      3.1.3
+// @version      3.1.7
 // @description  针对雨课堂视频进行自动播放，配置AI自动答题
 // @author       风之子
 // @license      GPL3
@@ -30,7 +30,7 @@
 
   // ---- 脚本配置，用户可修改 ----
   const Config = {
-    version: '3.1.3',     // 版本号
+    version: '3.1.7',     // 版本号
     playbackRate: 2,      // 视频播放倍速
     pptInterval: 3000,    // ppt翻页间隔
     storageKeys: {        // 使用者勿动
@@ -1929,6 +1929,30 @@ ${ocrText}
       panel.log(`检测到已播放到第 ${this.outside} 集，继续刷课...`);
       // 在课件页恢复时直接续播当前内容，不重新走列表流程
       if (location.pathname.includes('/studentCards/')) {
+        // PPT 型课件：直接在当前页逐页扫描（课页停 3 秒，视频页播完）
+        const swept = await this.sweepPptPages(document.title || '课件');
+        if (swept) {
+          if (Session.isStopped()) return;
+          panel.log('当前课件已逐页处理完成，返回目录页');
+          this.updateProgress(this.outside + 1, 0);
+          this.returnToCatalog();
+          await Utils.sleep(1000);
+          return;
+        }
+        // 页数型课件（x/y 页）：直接在课件页翻完，不依赖 video-box
+        const pr = await this.handlePageReader(document.title || '课件');
+        if (pr.handled) {
+          if (Session.isStopped()) return;
+          if (pr.done) {
+            panel.log('当前课件已翻完，返回目录页');
+            this.returnToCatalog();
+            await Utils.sleep(1000);
+          } else {
+            panel.log('⚠️ 当前课件未翻完，已停止');
+            this.shouldStop = true;
+          }
+          return;
+        }
         const videoBox = document.querySelector('.video-box');
         const boxText = videoBox?.innerText || '';
         if ((videoBox || document.querySelector('video')) && !boxText.includes('已完成')) {
@@ -2367,6 +2391,9 @@ ${ocrText}
         return;
       }
       course.click();
+      // 课件可能在新标签页打开：当前页失去可见性说明已交给新页面，直接返回，
+      // 否则会在目录页上执行 history.back()，把目录页退掉，导致找不到下一个课件
+      if (await this.waitForExternalHandoff(1500)) return;
       await Utils.sleep(3000);
 
       // 检测"查看课件"按钮（课件概况页专用）
@@ -2378,6 +2405,41 @@ ${ocrText}
       }
       const classType = document.querySelector('.el-card__header')?.innerText || '';
       const className = document.querySelector('.dialog-header')?.firstElementChild?.innerText || '课件';
+      // ---- PPT 逐页扫描：课页停 3 秒，视频页点开播完 ----
+      // 原版是「先翻完所有页，再统一找 .video-box」，那时主区停在最后一页，
+      // 其它页的 video-box 不可交互，所以永远播不到。必须每翻一页就地处理。
+      const pptHandled = await this.sweepPptPages(className);
+      if (pptHandled) {
+        if (Session.isStopped()) return;
+        this.updateProgress(this.outside + 1, 0);
+        if (haltIfNoAutoSwitch('当前课件处理完成')) {
+          this.shouldStop = true;
+          return;
+        }
+        this.returnToCatalog();
+        await Utils.sleep(1000);
+        return;
+      }
+      // ---- 页数型课件（左侧缩略图 + 主区大图的翻页阅读器）----
+      // 原版只认 .swiper-wrapper（PPT）和 .video-box（视频），遇到 studentCards/ppt 这类
+      // "x/y 页"阅读器会什么都不做就 updateProgress，导致假装刷完。
+      const pageReader = await this.handlePageReader(className);
+      if (pageReader.handled) {
+        if (Session.isStopped()) return;
+        if (!pageReader.done) {
+          panel.log('⚠️ 课件未翻完，保留进度并停止当前项');
+          this.shouldStop = true;
+          return;
+        }
+        this.updateProgress(this.outside + 1, 0);
+        if (haltIfNoAutoSwitch('当前课件已翻完')) {
+          this.shouldStop = true;
+          return;
+        }
+        this.returnToCatalog();
+        await Utils.sleep(1000);
+        return;
+      }
       if (classType.includes('PPT')) {
         const slides = document.querySelector('.swiper-wrapper')?.children || [];
         panel.log(`开始播放 PPT：${className}`);
@@ -2418,8 +2480,250 @@ ${ocrText}
         this.shouldStop = true;
         return;
       }
-      history.back();
+      this.returnToCatalog();
       await Utils.sleep(1000);
+    }
+
+    // 返回课程目录页：优先用 pendingAutoStart 里记录的 returnUrl，
+    // 不盲依赖 history 栈（课件在新标签打开时，当前页的 history 里没有目录页）
+    returnToCatalog() {
+      const pending = Store.getPendingAutoStart();
+      if (pending?.returnUrl) {
+        panel.log('返回课程目录页…');
+        location.href = pending.returnUrl;
+        return;
+      }
+      if (history.length > 1) {
+        history.back();
+        return;
+      }
+      if (pending?.classroomId) {
+        panel.log('返回课程目录页（按 classroomId）…');
+        location.href = `/v2/web/studentLog/${pending.classroomId}`;
+        return;
+      }
+      history.back();
+    }
+
+    // PPT 逐页扫描：每翻一页就地判断「课页 / 视频页」
+    // 课页 → 停 3 秒；视频页 → 点开 .video-box，等 video 元素，倍速静音播放到结束
+    // 返回 true 表示识别为 PPT 型课件并已处理完
+    async sweepPptPages(className) {
+      try {
+        return await this._sweepPptPages(className);
+      } catch (e) {
+        console.warn('[课件] 逐页扫描异常，回退到原处理逻辑：', e);
+        panel.log('⚠️ 逐页扫描异常，已回退到原处理逻辑');
+        return false;
+      }
+    }
+
+    async _sweepPptPages(className) {
+      const main = document.querySelector('.pptSwiper');
+      const sw = main?.swiper;
+      if (!sw || !sw.slides || !sw.slides.length) return false;
+      const total = sw.slides.length;
+      panel.log(`课件共 ${total} 页，开始逐页扫描（课页停 3 秒，视频页播完）`);
+      const pendingPages = [];
+
+      for (let i = 0; i < total; i++) {
+        if (Session.isStopped()) return true;
+        const goTo = async () => {
+          try { sw.slideTo(i, 0); } catch (_) { try { sw.slideTo(i); } catch (e) { /* 忽略 */ } }
+          await Utils.sleep(1500);
+        };
+        await goTo();
+
+        const active = main.querySelector('.swiper-slide-active');
+        const vb = active?.querySelector('.video-box');
+        const vbText = (vb?.innerText || '').trim();
+
+        if (!vb) {
+          panel.log(`第 ${i + 1}/${total} 页：课页，停留 3 秒`);
+          await Utils.sleep(Config.pptInterval);
+          continue;
+        }
+        if (!/未观看/.test(vbText)) {
+          panel.log(`第 ${i + 1}/${total} 页：已完成（${vbText || '无标记'}），跳过`);
+          continue;
+        }
+
+        // 每页最多播 2 次：播完先等服务端记账，再回查该页是否还标「未观看」
+        // 服务端按真实播放时长记账，且记账有延迟，播完立刻切页会偶发漏记
+        let ok = false;
+        for (let attempt = 1; attempt <= 2 && !ok; attempt++) {
+          if (Session.isStopped()) return true;
+          if (attempt > 1) {
+            panel.log(`第 ${i + 1}/${total} 页：上次未记账，重播（第 ${attempt} 次）`);
+            await goTo();
+          }
+          panel.log(`第 ${i + 1}/${total} 页：检测到视频，开始播放（第 ${attempt} 次）`);
+          const curVb = main.querySelector('.swiper-slide-active')?.querySelector('.video-box');
+          if (!curVb) break;
+          curVb.click();
+
+          const got = await Utils.poll(() => Boolean(document.querySelector('video')), { interval: 500, timeout: 20000 });
+          if (!got) { panel.log(`第 ${i + 1} 页：点击后未出现 video 元素`); continue; }
+          await Utils.sleep(600);
+          const v = document.querySelector('video');
+          if (!v) { panel.log(`第 ${i + 1} 页：video 元素消失`); continue; }
+
+          // 先静音再播：未静音时 play() 会被自动播放策略拒绝，表现为一直 paused
+          v.muted = true;
+          Player.applySpeed(v, false);        // 只设倍速，不自动播放
+          const stopPause = Player.blockPause(v);  // 装暂停拦截并启动播放（失败自动重试）
+
+          // 保活：页面会反复把 muted / playbackRate 重置回去并把播放暂停，每秒拉回
+          const targetRate = Store.getRateConf().targetRate;
+          const keepAlive = setInterval(() => {
+            if (Session.isStopped()) return;
+            const cur = document.querySelector('video');
+            if (!cur || cur.ended) return;
+            if (!cur.muted) cur.muted = true;
+            if (Math.abs(cur.playbackRate - targetRate) > 0.01) cur.playbackRate = targetRate;
+            if (cur.paused) cur.play().catch(() => { });
+          }, 1000);
+
+          const bounded = document.querySelector('video');
+          const ddl = await Utils.getDDL();
+          await Utils.poll(() => {
+            Utils.dismissPopups();
+            const cur = document.querySelector('video');
+            if (!cur) return true;                        // 播放器被关掉
+            if (bounded && cur !== bounded) return true;  // 已自动切到下一个视频
+            return cur.ended || (cur.duration > 0 && cur.currentTime >= cur.duration - 0.3);
+          }, { interval: 2000, timeout: ddl });
+
+          clearInterval(keepAlive);
+          stopPause();
+          panel.log(`第 ${i + 1} 页视频播放结束，等待服务端记账…`);
+          await Utils.sleep(8000);
+
+          // 回查该页状态：不再含「未观看」才算真的记账成功
+          await goTo();
+          const afterVb = main.querySelector('.swiper-slide-active')?.querySelector('.video-box');
+          const afterText = (afterVb?.innerText || '').trim();
+          ok = !/未观看/.test(afterText);
+          if (!ok) panel.log(`第 ${i + 1} 页仍显示「${afterText || '无标记'}」`);
+        }
+        if (!ok) {
+          pendingPages.push(i + 1);
+          panel.log(`⚠️ 第 ${i + 1} 页重试 2 次仍未记账，先记入待补清单`);
+        }
+      }
+      if (pendingPages.length) {
+        panel.log(`第一轮结束，未记账的页：第 ${pendingPages.join('、')} 页。再点一次「开始刷课」会自动跳过已完成的，只补这些页`);
+      } else {
+        panel.log('全部页面处理完毕，均已记账 ✅');
+      }
+      return true;
+    }
+
+    // 页数型课件阅读器（studentCards/ppt?is_chapter=1 这类）
+    // 页面特征：左侧一列缩略图，每项角标"未读"；顶部显示"学习进度: x/y"；主区显示当前页大图。
+    // 策略：反复点第一个带"未读"的缩略图，直到"未读"清零且顶部进度走满。
+    // 返回 { handled, done }：handled=识别为本类型，done=确实翻完了。
+    async handlePageReader(className) {
+      try {
+        return await this._handlePageReader(className);
+      } catch (e) {
+        console.warn('[课件] 页数型阅读器处理异常，回退：', e);
+        return { handled: false, done: false };
+      }
+    }
+
+    async _handlePageReader(className) {
+      // "未读"角标：优先取叶子节点，其次取文本正好是"未读"的最小容器
+      const unreadOf = () => {
+        const all = [...document.querySelectorAll('*')];
+        const leaf = all.filter(el => el.children.length === 0
+          && /^未读$/.test((el.textContent || '').trim())
+          && el.offsetParent !== null);
+        if (leaf.length) return leaf;
+        return all.filter(el => el.children.length <= 1
+          && /^未读$/.test((el.textContent || '').trim())
+          && el.offsetParent !== null);
+      };
+
+      const progressOf = () => {
+        const m = (document.body.innerText || '').match(/学习进度[：:]\s*(\d+)\s*\/\s*(\d+)/);
+        return m ? { cur: Number(m[1]), total: Number(m[2]) } : null;
+      };
+
+      const p0 = progressOf();
+      const u0 = unreadOf().length;
+      // 只有真的存在"未读"角标时才接管；否则一律交回原有逻辑，
+      // 避免把普通视频课件（也有"学习进度 x/y"）误判成本类型
+      if (!u0) return { handled: false, done: false };
+
+      panel.log(`检测到页数型课件：${className}，进度 ${p0 ? `${p0.cur}/${p0.total}` : '未知'}，未读 ${u0}`);
+
+      // 从"未读"角标向上找可点击的缩略图容器
+      const clickThumb = node => {
+        let target = node;
+        for (let k = 0; k < 8 && target.parentElement; k++) {
+          target = target.parentElement;
+          const cls = String(target.className || '');
+          if (target.querySelector('img') || /thumb|page|slide|item|card/i.test(cls)) break;
+        }
+        target.click();
+        return target;
+      };
+
+      // 兜底翻页：部分阅读器不显示"未读"，只能靠键盘/点击主区右侧推进
+      const pressNext = async () => {
+        const opts = { key: 'ArrowRight', code: 'ArrowRight', keyCode: 39, which: 39, bubbles: true };
+        for (const t of ['keydown', 'keyup']) {
+          document.dispatchEvent(new KeyboardEvent(t, opts));
+          window.dispatchEvent(new KeyboardEvent(t, opts));
+        }
+        const img = [...document.querySelectorAll('img')]
+          .filter(i => i.offsetParent && i.width > 400)
+          .sort((a, b) => b.width * b.height - a.width * a.height)[0];
+        if (img) {
+          const r = img.getBoundingClientRect();
+          const hit = document.elementFromPoint(Math.min(r.right - 30, window.innerWidth - 10), r.top + r.height / 2);
+          if (hit && hit !== document.body) hit.click();
+        }
+      };
+
+      let guard = 0;
+      let lastUnread = u0;
+      let lastProgress = p0 ? p0.cur : -1;
+      let stuck = 0;
+      while (!Session.isStopped() && guard < 400) {
+        const unread = unreadOf();
+        const pNow = progressOf();
+        const reachedEnd = pNow && pNow.cur >= pNow.total;
+        if (!unread.length && reachedEnd) break;
+
+        if (unread.length) {
+          clickThumb(unread[0]);
+        } else if (pNow) {
+          // 没有角标但进度没满 → 键盘/点右侧翻页
+          await pressNext();
+        } else {
+          break;
+        }
+        await Utils.sleep(Config.pptInterval);
+        guard++;
+
+        const nowUnread = unreadOf().length;
+        const nowProgress = progressOf() ? progressOf().cur : -1;
+        if (nowUnread >= lastUnread && nowProgress <= lastProgress) stuck++; else stuck = 0;
+        lastUnread = nowUnread;
+        lastProgress = nowProgress;
+        if (guard % 5 === 0) panel.log(`翻页中… 剩余未读 ${nowUnread}，进度 ${nowProgress}`);
+        if (stuck >= 8) {
+          panel.log('连续多次翻页无进展，可能被拦截');
+          break;
+        }
+      }
+
+      const p1 = progressOf();
+      if (p1) panel.log(`课件进度 ${p1.cur}/${p1.total}`);
+      const done = unreadOf().length === 0 && (!p1 || p1.cur >= p1.total);
+      return { handled: true, done };
     }
   }
 
