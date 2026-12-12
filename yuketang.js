@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         雨课堂刷课助手
 // @namespace    http://tampermonkey.net/
-// @version      3.1.3
+// @version      3.1.4
 // @description  针对雨课堂视频进行自动播放，配置AI自动答题
 // @author       风之子
 // @license      GPL3
@@ -30,7 +30,7 @@
 
   // ---- 脚本配置，用户可修改 ----
   const Config = {
-    version: '3.1.3',     // 版本号
+    version: '3.1.4',     // 版本号
     playbackRate: 2,      // 视频播放倍速
     pptInterval: 3000,    // ppt翻页间隔
     storageKeys: {        // 使用者勿动
@@ -90,10 +90,19 @@
         }, interval);
       });
     },
-    // 使用UI课程完成度来判别是否完成课程
+    // 使用UI课程完成度来判别是否完成课程（严格要求 100% 或 已完成，不再把 98%/99% 当作完成）
     isProgressDone(text) {
       if (!text) return false;
-      return text.includes('100%') || text.includes('99%') || text.includes('98%') || text.includes('已完成');
+      const str = String(text);
+      return /(?:^|[^\d])100(?:\.0+)?%/.test(str) || str.includes('已完成');
+    },
+    formatSeconds(seconds) {
+      const total = Math.max(0, Math.floor(Number(seconds) || 0));
+      const h = Math.floor(total / 3600);
+      const m = Math.floor((total % 3600) / 60);
+      const s = total % 60;
+      const pad = n => String(n).padStart(2, '0');
+      return h > 0 ? `${pad(h)}:${pad(m)}:${pad(s)}` : `${pad(m)}:${pad(s)}`;
     },
     getCurrentClassroomId() {
       const query = new URLSearchParams(location.search);
@@ -261,6 +270,7 @@
       return {
         autoSwitch: saved.autoSwitch ?? true,
         restoreOnStop: saved.restoreOnStop ?? true,
+        requireFullCompletion: saved.requireFullCompletion ?? true,
       };
     },
     setFlowConf(conf) {
@@ -657,6 +667,13 @@
                 </div>
                 <div class="form-item">
                   <label class="checkbox-label">
+                    <input type="checkbox" id="flow_require_full_completion">
+                    未满 100% 从头播放，达 100% 后自动跳转下一节
+                  </label>
+                  <div class="hint">开启：进入未完成视频时重置回 00:00 从头播放（拦截播放器恢复后半段历史进度），播完仍未达 100% 时自动从头重播，完成度达到 100%（已完成）后立即跳转下一节</div>
+                </div>
+                <div class="form-item">
+                  <label class="checkbox-label">
                     <input type="checkbox" id="flow_auto_switch">
                     自动切换下一个任务点/切换界面
                   </label>
@@ -712,6 +729,7 @@
       rateDirectSet: doc.getElementById('rate_direct_set'),
       rateKeepAlive: doc.getElementById('rate_keep_alive'),
       rateUnlock: doc.getElementById('rate_unlock'),
+      flowRequireFullCompletion: doc.getElementById('flow_require_full_completion'),
       flowAutoSwitch: doc.getElementById('flow_auto_switch'),
       flowRestoreOnStop: doc.getElementById('flow_restore_on_stop'),
       minimality: doc.getElementById('minimality'),
@@ -820,6 +838,7 @@
     };
     const loadFlowConf = () => {
       const saved = Store.getFlowConf();
+      ui.flowRequireFullCompletion.checked = saved.requireFullCompletion;
       ui.flowAutoSwitch.checked = saved.autoSwitch;
       ui.flowRestoreOnStop.checked = saved.restoreOnStop;
     };
@@ -861,6 +880,7 @@
       };
       Store.setRateConf(rateConf);
       const flowConf = {
+        requireFullCompletion: ui.flowRequireFullCompletion.checked,
         autoSwitch: ui.flowAutoSwitch.checked,
         restoreOnStop: ui.flowRestoreOnStop.checked
       };
@@ -1127,6 +1147,205 @@
       const currentTime = Number(media.currentTime || 0);
       return Number.isFinite(duration) && duration > 1 && currentTime > 0 && duration - currentTime <= threshold;
     },
+    // 将媒体播放位置重置到 00:00（兜底原生原型 setter，避免个别播放器实例拦截赋值）
+    seekToStart(media) {
+      if (!media) return false;
+      try {
+        media.currentTime = 0;
+      } catch (_) { }
+      try {
+        if (Number(media.currentTime || 0) > 1) {
+          const protoDesc = Object.getOwnPropertyDescriptor(HTMLMediaElement.prototype, 'currentTime');
+          if (protoDesc && typeof protoDesc.set === 'function') {
+            protoDesc.set.call(media, 0);
+          }
+        }
+      } catch (_) { }
+      return Number(media.currentTime || 0) <= 1.5;
+    },
+    // 起播回拉守卫：拦截雨课堂异步加载历史观看记录后把播放位置跳到后半段的行为，保证从头播完未完成部分。
+    // 仅在起播/重播后的短暂窗口内生效，且放行用户手动拖动进度条。
+    createRewindGuard(media, { isDone = () => false, onRewind = null, guardDurationMs = 12000 } = {}) {
+      let currentMedia = null;
+      let lastTime = 0;
+      let lastWallMs = Date.now();
+      let guardUntilMs = Date.now() + guardDurationMs;
+      let userSeeked = false;
+      let lastLogMs = 0;
+      const events = ['loadedmetadata', 'loadeddata', 'canplay', 'playing', 'seeked', 'timeupdate'];
+
+      const check = () => {
+        if (!currentMedia || Session.isStopped() || isDone() || userSeeked) return;
+        const now = Date.now();
+        const cur = Number(currentMedia.currentTime || 0);
+        if (RateUnlock.isUserGesture()) {
+          userSeeked = true;
+          lastTime = cur;
+          lastWallMs = now;
+          return;
+        }
+        if (now > guardUntilMs) {
+          lastTime = cur;
+          lastWallMs = now;
+          return;
+        }
+        const dtSec = Math.max(0, (now - lastWallMs) / 1000);
+        const rate = Math.max(Number(currentMedia.playbackRate || 1), 1);
+        const maxExpected = lastTime + dtSec * rate + 4;
+        if (cur > maxExpected && cur > 3) {
+          this.seekToStart(currentMedia);
+          lastTime = 0;
+          lastWallMs = now;
+          // 播放器若二次恢复断点，再延长一小段守卫窗口
+          guardUntilMs = Math.max(guardUntilMs, now + 5000);
+          if (currentMedia.paused && !Session.isStopped()) {
+            currentMedia.play().catch(() => { });
+          }
+          if (onRewind && now - lastLogMs > 1500) {
+            lastLogMs = now;
+            onRewind(cur);
+          }
+          return;
+        }
+        if (cur <= maxExpected) {
+          lastTime = cur;
+          lastWallMs = now;
+        }
+      };
+
+      const detach = () => {
+        if (!currentMedia) return;
+        for (const evt of events) currentMedia.removeEventListener(evt, check);
+        currentMedia = null;
+      };
+
+      const attach = target => {
+        if (target === currentMedia) return;
+        detach();
+        if (!target) return;
+        currentMedia = target;
+        for (const evt of events) currentMedia.addEventListener(evt, check);
+        check();
+      };
+
+      const reset = (target = currentMedia) => {
+        userSeeked = false;
+        lastTime = 0;
+        lastWallMs = Date.now();
+        guardUntilMs = Date.now() + guardDurationMs;
+        if (target && target !== currentMedia) attach(target);
+        if (currentMedia) this.seekToStart(currentMedia);
+      };
+
+      const timer = setInterval(check, 500);
+      if (media) attach(media);
+
+      return {
+        attach,
+        reset,
+        check,
+        stop() {
+          clearInterval(timer);
+          detach();
+        }
+      };
+    },
+    // 通用进度等待：在完成度达到 100%（已完成）前不跳过；若视频先播完仍未满 100%，等待心跳宽限后从 00:00 重播。
+    // 返回 true 表示完成度已达标或已过截止，false 表示超时/超过重播上限/已停止。
+    async waitForProgressDone({
+      getMedia = () => document.querySelector('video') || document.querySelector('audio'),
+      isDone = () => false,
+      isDeadline = () => false,
+      getProgressText = () => '',
+      title = '视频',
+      autoplayAudio = false,
+      maxReplays = 5,
+      endGraceMs = 6000
+    } = {}) {
+      const requireFull = Store.getFlowConf().requireFullCompletion;
+      let media = getMedia();
+      if (isDeadline() || isDone()) return true;
+
+      const rewindGuard = requireFull
+        ? this.createRewindGuard(media, {
+          isDone: () => isDone() || isDeadline(),
+          onRewind: jumpedTo => panel.log(`检测到播放器恢复历史进度（${Utils.formatSeconds(jumpedTo)}），已重置回 00:00 从头播放`)
+        })
+        : null;
+
+      if (requireFull && media && Number(media.currentTime || 0) > 1.5) {
+        panel.log(`${title} 完成度未满 100%，从 ${Utils.formatSeconds(media.currentTime)} 重置回 00:00 从头播放`);
+        this.seekToStart(media);
+        rewindGuard?.reset(media);
+      }
+
+      const calcPassTimeout = target => {
+        const duration = Number(target?.duration || 0);
+        if (Number.isFinite(duration) && duration > 0) {
+          return Math.max(duration * 2000, 60_000);
+        }
+        return 180_000;
+      };
+
+      let replayCount = 0;
+      let passStart = Date.now();
+      let hasPlayedForward = false;
+      try {
+        while (!Session.isStopped()) {
+          Utils.dismissPopups();
+          if (isDeadline() || isDone()) return true;
+          const currentMedia = getMedia();
+          if (currentMedia && currentMedia !== media) {
+            media = currentMedia;
+            rewindGuard?.attach(media);
+          }
+          if (media) {
+            const cur = Number(media.currentTime || 0);
+            const dur = Number(media.duration || 0);
+            if (cur >= Math.min(3, dur > 0 ? dur * 0.3 : 3)) {
+              hasPlayedForward = true;
+            }
+            const reachedEnd = Boolean(media.ended || (hasPlayedForward && this.isNearEnd(media, 0.8)));
+            if (reachedEnd) {
+              // 播完后先等待服务器心跳回写完成度
+              const graceStart = Date.now();
+              while (Date.now() - graceStart < endGraceMs && !Session.isStopped()) {
+                Utils.dismissPopups();
+                if (isDeadline() || isDone()) return true;
+                await Utils.sleep(500);
+              }
+              if (Session.isStopped()) return false;
+              if (isDeadline() || isDone()) return true;
+              if (!requireFull) return true;
+              if (replayCount >= maxReplays) {
+                panel.warn(`${title} 已从头重播 ${maxReplays} 次但完成度仍未达 100%（当前：${getProgressText() || '未完成'}），停止自动跳转`);
+                return false;
+              }
+              replayCount++;
+              panel.log(`🔄 ${title} 视频已播完但完成度未满 100%（当前：${getProgressText() || '未完成'}），第 ${replayCount}/${maxReplays} 次从 00:00 重播...`);
+              hasPlayedForward = false;
+              this.seekToStart(media);
+              rewindGuard?.reset(media);
+              this.applySpeed(media, autoplayAudio);
+              media.play().catch(() => { });
+              passStart = Date.now();
+              continue;
+            }
+            if (media.paused && !media.ended && !this.isNearEnd(media, 0.8)) {
+              media.play().catch(() => { });
+            }
+          }
+          if (Date.now() - passStart > calcPassTimeout(media)) {
+            panel.warn(`${title} 等待完成度达到 100% 超时（当前：${getProgressText() || '未知'}）`);
+            return false;
+          }
+          await Utils.sleep(1000);
+        }
+        return false;
+      } finally {
+        rewindGuard?.stop();
+      }
+    },
     // 接管媒体并设速：autoplay 为 true 时先启动播放并静音（音频/内嵌视频路径）
     applySpeed(media, autoplay = false) {
       if (Session.isStopped()) return;
@@ -1268,6 +1487,143 @@
       const display = document.querySelector('.xt_video_player_current_time_display')?.innerText?.trim() || '';
       const [current, total] = display.split(' / ').map(text => text?.trim());
       return Boolean(playedDelta >= minPlayedDelta && current && total && current === total);
+    },
+    // 定位左侧目录栏根（避免把左侧整门课总进度“完成度 63.49%”误判成当前视频完成度）
+    getSidebarRoot(media) {
+      const leaf = document.querySelector('.nav-item-leaf-box') || document.querySelector('.leaf-item');
+      if (!leaf) return null;
+      let node = leaf;
+      while (node.parentElement && node.parentElement !== document.body && node.parentElement !== document.documentElement) {
+        if (media && node.parentElement.contains(media)) return node;
+        if (node.parentElement.querySelector('video, audio, .container-problem')) return node;
+        node = node.parentElement;
+      }
+      return node;
+    },
+    // 定位右侧主内容区根（包含当前视频及其上方状态栏，严格排除左侧目录栏）
+    getMainContentRoot(media, sidebarRoot) {
+      if (!media) return document.body || document.documentElement;
+      let node = media;
+      while (node.parentElement && node.parentElement !== document.body && node.parentElement !== document.documentElement) {
+        if (sidebarRoot && node.parentElement.contains(sidebarRoot)) return node;
+        if (node.parentElement.querySelector('.nav-item-leaf-box, .leaf-item')) return node;
+        node = node.parentElement;
+      }
+      return node;
+    },
+    // 解析完成度文本 -> { percent: number, done: boolean, text: string } | null
+    // 严格要求 100% 或 “已完成”，98%/99% 一律判为未完成
+    parseProgressText(rawText, { strictColon = false } = {}) {
+      const text = this.normalizeText(rawText);
+      if (!text || text.length > 60) return null;
+      const percentRegex = strictColon
+        ? /完成度\s*[：:]\s*(\d+(?:\.\d+)?)\s*%/
+        : /完成度\s*[：:\s]\s*(\d+(?:\.\d+)?)\s*%/;
+      const pctMatch = text.match(percentRegex);
+      if (pctMatch) {
+        const percent = parseFloat(pctMatch[1]);
+        if (Number.isFinite(percent)) {
+          return { percent, done: percent >= 100, text };
+        }
+      }
+      if (/^已完成(?:\s*(?:详情|[（(]\s*100(?:\.0+)?%\s*[）)]))?$/.test(text)) {
+        return { percent: 100, done: true, text };
+      }
+      if (/^(?:未开始|未完成)(?:\s*详情)?$/.test(text)) {
+        return { percent: 0, done: false, text };
+      }
+      return null;
+    },
+    // 读取 ai-workspace 当前视频/音频顶部状态栏的完成度（如 “完成度：80%” / “已完成”）
+    getVideoProgressInfo(media = this.getMedia()) {
+      const sidebarRoot = this.getSidebarRoot(media);
+      const mainRoot = this.getMainContentRoot(media, sidebarRoot) || document.body;
+      if (!mainRoot) {
+        return { found: false, done: false, percent: null, text: '', deadlinePassed: false };
+      }
+      const mediaRect = media?.getBoundingClientRect?.();
+      const hasMediaBox = Boolean(mediaRect && mediaRect.width > 0 && mediaRect.height > 0);
+      const sbRect = sidebarRoot?.getBoundingClientRect?.();
+      const hasSidebarBox = Boolean(sbRect && sbRect.width > 0);
+
+      const isInsideExcluded = el => {
+        if (!el) return true;
+        if (el.id === 'ykt-helper-iframe') return true;
+        if (sidebarRoot && sidebarRoot.contains(el)) return true;
+        if (media && (el === media || media.contains(el))) return true;
+        if (el.closest?.('.xt_video_player, xt-wrap, xt-controls')) return true;
+        return false;
+      };
+      const isAboveMedia = rect => !hasMediaBox || rect.bottom <= mediaRect.top + 45;
+      const isRightOfSidebar = rect => {
+        if (hasSidebarBox && rect.right <= sbRect.right + 5) return false;
+        if (hasMediaBox && rect.right <= mediaRect.left - 10) return false;
+        return true;
+      };
+
+      let deadlinePassed = false;
+      const candidates = [];
+      const nodes = mainRoot.querySelectorAll('span, div, p, section, header, a, button, label');
+      for (const el of nodes) {
+        if (isInsideExcluded(el)) continue;
+        if (!this.isVisibleElement(el)) continue;
+        const rect = el.getBoundingClientRect();
+        if (!isRightOfSidebar(rect)) continue;
+        const text = this.normalizeText(el.innerText || '');
+        if (!text || text.length > 80) continue;
+
+        const above = isAboveMedia(rect);
+        if (above && /(?:已过考核截止时间|已过截止时间|考核已截止)/.test(text)) {
+          deadlinePassed = true;
+        }
+        if (media && el.contains(media)) continue;
+        // 仅在视频上方状态栏读取完成度，避免命中下方“知识导引/讲稿”正文里的“已完成”字样
+        if (!above) continue;
+
+        const parentText = this.normalizeText(el.parentElement?.innerText || '');
+        const nearDetail = parentText.length <= 120 && parentText.includes('详情');
+        const strictColon = mainRoot === document.body && !nearDetail;
+        const parsed = this.parseProgressText(text, { strictColon });
+        if (!parsed) continue;
+
+        const isLeafLike = el.children.length === 0;
+        const score = (nearDetail ? 1000 : 0)
+          + (isLeafLike ? 200 : 0)
+          + (/完成度\s*[：:]/.test(text) || text === '已完成' ? 100 : 0)
+          - text.length;
+        candidates.push({ ...parsed, score });
+      }
+
+      if (candidates.length) {
+        candidates.sort((a, b) => b.score - a.score);
+        const best = candidates[0];
+        return {
+          found: true,
+          done: best.done,
+          percent: best.percent,
+          text: best.text,
+          deadlinePassed
+        };
+      }
+
+      // 兜底兼容部分页面的 .progress-wrap .text
+      const progressWrapText = this.normalizeText(mainRoot.querySelector('.progress-wrap .text')?.innerText || '');
+      if (progressWrapText) {
+        const parsed = this.parseProgressText(progressWrapText) || (Utils.isProgressDone(progressWrapText)
+          ? { percent: 100, done: true, text: progressWrapText }
+          : null);
+        if (parsed) {
+          return {
+            found: true,
+            done: parsed.done,
+            percent: parsed.percent,
+            text: parsed.text,
+            deadlinePassed
+          };
+        }
+      }
+
+      return { found: false, done: false, percent: null, text: '', deadlinePassed };
     },
     keepAlive(shouldResume = () => true) {
       let lastMedia = null;
@@ -2021,19 +2377,33 @@ ${ocrText}
       course.click();
       if (await this.waitForExternalHandoff(1500)) return;
       await Utils.sleep(3000);
-      const progressNode = document.querySelector('.progress-wrap')?.querySelector('.text');
+      const getProgressText = () => document.querySelector('.progress-wrap')?.querySelector('.text')?.innerHTML || '';
       const title = document.querySelector('.title')?.innerText || '视频';
-      const isDeadline = document.querySelector('.box')?.innerText.includes('已过考核截止时间');
-      if (isDeadline) panel.log(`${title} 已过截止，进度不再增加，将直接跳过`);
-      Player.applySpeed();
+      const isDeadline = () => Boolean(document.querySelector('.box')?.innerText.includes('已过考核截止时间'));
+      if (isDeadline()) panel.log(`${title} 已过截止，进度不再增加，将直接跳过`);
+      const video = document.querySelector('video');
+      if (Store.getFlowConf().requireFullCompletion && !isDeadline() && !Utils.isProgressDone(getProgressText()) && video) {
+        Player.seekToStart(video);
+      }
+      Player.applySpeed(video);
       Player.mute();
-      const stopObserve = Player.blockPause(document.querySelector('video'));
-      await Utils.poll(() => {
-        Utils.dismissPopups();
-        return isDeadline || Utils.isProgressDone(progressNode?.innerHTML);
-      }, { interval: 5000, timeout: await Utils.getDDL() });
+      const stopObserve = Player.blockPause(video);
+      const done = await Player.waitForProgressDone({
+        getMedia: () => document.querySelector('video'),
+        isDone: () => Utils.isProgressDone(getProgressText()),
+        isDeadline,
+        getProgressText,
+        title
+      });
       stopObserve();
       if (Session.isStopped()) return;
+      if (!done) {
+        panel.warn(`${title} 未达到 100% 完成度，已停止自动跳转`);
+        this.shouldStop = true;
+        Store.clearPendingAutoStart();
+        panel.resetStartButton('开始刷课');
+        return;
+      }
       this.updateProgress(this.outside + 1, 0);
       if (haltIfNoAutoSwitch('当前视频播放完成')) {
         this.shouldStop = true;
@@ -2100,21 +2470,36 @@ ${ocrText}
       item.click();
       if (await this.waitForExternalHandoff()) return idx;
       await Utils.sleep(2500);
+      const getProgressText = () => document.querySelector('.progress-wrap')?.querySelector('.text')?.innerHTML || '';
+      const getMedia = () => document.querySelector(audio ? 'audio' : 'video');
+      const media = getMedia();
+      if (Store.getFlowConf().requireFullCompletion && !Utils.isProgressDone(getProgressText()) && media) {
+        Player.seekToStart(media);
+      }
       let stopPause = () => { };
       if (audio) {
-        Player.applySpeed(document.querySelector('audio'), true);
+        Player.applySpeed(media, true);
       } else {
-        Player.applySpeed();
+        Player.applySpeed(media);
         Player.mute();
-        stopPause = Player.blockPause(document.querySelector('video'));
+        stopPause = Player.blockPause(media);
       }
-      const progressNode = document.querySelector('.progress-wrap')?.querySelector('.text');
-      await Utils.poll(() => {
-        Utils.dismissPopups();
-        return Utils.isProgressDone(progressNode?.innerHTML);
-      }, { interval: 3000, timeout: await Utils.getDDL() });
+      const done = await Player.waitForProgressDone({
+        getMedia,
+        isDone: () => Utils.isProgressDone(getProgressText()),
+        getProgressText,
+        title,
+        autoplayAudio: audio
+      });
       stopPause();
       if (Session.isStopped()) return idx;
+      if (!done) {
+        panel.warn(`${title} 未达到 100% 完成度，已停止自动跳转`);
+        this.shouldStop = true;
+        Store.clearPendingAutoStart();
+        panel.resetStartButton('开始刷课');
+        return idx;
+      }
       panel.log(`${title} 播放完成`);
       idx++;
       this.updateProgress(this.outside, idx);
@@ -2311,7 +2696,9 @@ ${ocrText}
       const start = Date.now();
       let boundVideo = null;
       let stopObserve = () => { };
+      let rewindGuard = null;
       let reopenAttempts = 0;
+      const requireFull = Store.getFlowConf().requireFullCompletion;
       try {
         while (Date.now() - start < deadline && !Session.isStopped()) {
           Utils.dismissPopups();
@@ -2342,10 +2729,20 @@ ${ocrText}
           }
           if (video !== boundVideo) {
             stopObserve();
-            Player.applySpeed();
+            rewindGuard?.stop();
+            if (requireFull && Number(video.currentTime || 0) > 1.5) {
+              Player.seekToStart(video);
+            }
+            Player.applySpeed(video);
             Player.mute();
             boundVideo = video;
             stopObserve = Player.blockPause(video);
+            rewindGuard = requireFull
+              ? Player.createRewindGuard(video, {
+                isDone: () => Boolean(document.querySelector('.video-box')?.innerText?.includes('已完成')),
+                onRewind: jumpedTo => panel.log(`检测到课件播放器恢复历史进度（${Utils.formatSeconds(jumpedTo)}），已重置回 00:00 从头播放`)
+              })
+              : null;
           }
           const times = display.innerText || '';
           const [nowTime, totalTime] = times.split(' / ');
@@ -2355,6 +2752,7 @@ ${ocrText}
         return false;
       } finally {
         stopObserve();
+        rewindGuard?.stop();
       }
     }
 
@@ -2448,55 +2846,47 @@ ${ocrText}
         await Utils.sleep(2000);
         const className = document.querySelector('.header-bar')?.firstElementChild?.innerText || '';
         const classType = document.querySelector('.header-bar')?.firstElementChild?.firstElementChild?.getAttribute('class') || '';
-        const classStatus = document.querySelector('#app > div.app_index-wrapper > div.wrap > div.viewContainer.heightAbsolutely > div > div > div > div > section.title')?.lastElementChild?.innerText || '';
+        const getProStatus = () => document.querySelector('#app > div.app_index-wrapper > div.wrap > div.viewContainer.heightAbsolutely > div > div > div > div > section.title')?.lastElementChild?.innerText || '';
+        const classStatus = getProStatus();
         if (classType.includes('tuwen') && !classStatus.includes('已读')) {
           panel.log(`正在阅读：${className}`);
           await Utils.sleep(2000);
         } else if (classType.includes('taolun')) {
           panel.log(`讨论区暂不自动发帖，${className}`);
           await Utils.sleep(2000);
-        } else if (classType.includes('shipin') && !classStatus.includes('100%')) {
+        } else if (classType.includes('shipin') && !Utils.isProgressDone(classStatus)) {
           panel.log(`2s 后开始播放：${className}`);
           await Utils.sleep(2000);
-          let statusTimer;
-          let videoTimer;
-          try {
-            statusTimer = setInterval(() => {
-              const status = document.querySelector('#app > div.app_index-wrapper > div.wrap > div.viewContainer.heightAbsolutely > div > div > div > div > section.title')?.lastElementChild?.innerText || '';
-              if (status.includes('100%') || status.includes('99%') || status.includes('98%') || status.includes('已完成')) {
-                panel.log(`${className} 播放完毕`);
-                clearInterval(statusTimer);
-                statusTimer = null;
-              }
-            }, 200);
-
-            const videoWaitStart = Date.now();
-            videoTimer = setInterval(() => {
-              if (Session.isStopped()) return;
-              const video = document.querySelector('video');
-              if (video) {
-                setTimeout(() => {
-                  if (Session.isStopped()) return;
-                  Player.applySpeed();
-                  Player.mute();
-                  Player.blockPause(video); // 不接管清理：暂停拦截随页面持续生效，跨集数不中断
-                }, 2000);
-                clearInterval(videoTimer);
-                videoTimer = null;
-              } else if (Date.now() - videoWaitStart > 20000) {
-                location.reload();
-              }
-            }, 5000);
-
-            await Utils.sleep(8000);
-            await Utils.poll(() => {
-              const status = document.querySelector('#app > div.app_index-wrapper > div.wrap > div.viewContainer.heightAbsolutely > div > div > div > div > section.title')?.lastElementChild?.innerText || '';
-              return status.includes('100%') || status.includes('99%') || status.includes('98%') || status.includes('已完成');
-            }, { interval: 1000, timeout: await Utils.getDDL() });
-          } finally {
-            if (statusTimer) clearInterval(statusTimer);
-            if (videoTimer) clearInterval(videoTimer);
+          const videoReady = await Utils.poll(() => Boolean(document.querySelector('video')), { interval: 500, timeout: 20000 });
+          if (Session.isStopped()) return;
+          const video = document.querySelector('video');
+          if (!videoReady || !video) {
+            location.reload();
+            return;
           }
+          await Utils.sleep(1500);
+          if (Session.isStopped()) return;
+          if (Store.getFlowConf().requireFullCompletion && !Utils.isProgressDone(getProStatus())) {
+            Player.seekToStart(video);
+          }
+          Player.applySpeed(video);
+          Player.mute();
+          Player.blockPause(video); // 不接管清理：暂停拦截随页面持续生效，跨集数不中断
+          const done = await Player.waitForProgressDone({
+            getMedia: () => document.querySelector('video'),
+            isDone: () => Utils.isProgressDone(getProStatus()),
+            isDeadline: () => Boolean(document.querySelector('.viewContainer')?.innerText?.includes('已过考核截止时间')),
+            getProgressText: getProStatus,
+            title: className || `第 ${classCount} 集`
+          });
+          if (Session.isStopped()) return;
+          if (!done) {
+            panel.warn(`${className || `第 ${classCount} 集`} 未达到 100% 完成度，已停止自动跳转`);
+            Store.clearPendingAutoStart();
+            panel.resetStartButton('开始刷课');
+            return;
+          }
+          panel.log(`✅ ${className} 完成度已达 100%，播放完毕`);
         } else if (classType.includes('zuoye')) {
           panel.log(`进入作业：${className}（暂无自动答题）`);
           await Utils.sleep(2000);
@@ -2546,19 +2936,36 @@ ${ocrText}
       return pending.returnUrl || '';
     }
 
-    async autoSelect() {
+    async autoSelect(previousLeafId = '') {
       if (Session.isStopped()) return;
       // 进入ai - workspace的方式有两种：可以处理两种不同的逻辑，增加兼容性
-      const returnUrl = this.getReturnUrl()
+      const returnUrl = this.getReturnUrl();
       // 1. 从传统的 v2 - pro / lms 的目录新开标签页进入（开始刷课）的
       if (returnUrl) {
-        await this.returnToSource(returnUrl)
+        await this.returnToSource(returnUrl);
       } else {
         // 2. 直接从ai - workspac页面进入（开始刷课）的
-        panel.log("检测到是从ai - workspac页面点击开始刷课");
+        const currentRoute = AiWorkspace.getRoute();
+        // 防止播放器自身在播完时已自动跳到下一节，脚本再次点击导致跳过中间章节
+        if (previousLeafId && currentRoute?.leafId && currentRoute.leafId !== previousLeafId) {
+          panel.log('检测到页面已自动切换到下一节，直接继续处理');
+          await Utils.sleep(1200);
+          await this.run(false);
+          return;
+        }
+        panel.log('检测到是从ai - workspac页面点击开始刷课');
         this.source = document.querySelectorAll('.nav-item-leaf-box'); // ai-workspace 课程列表
-        this.activateIndex = Array.from(this.source).findIndex(el => el.firstChild.classList.contains("is-active")) // 现在正在刷第几个（从0开始）
-        await this.handleNext(this.activateIndex + 1)
+        this.activateIndex = Array.from(this.source).findIndex(el =>
+          el.firstElementChild?.classList?.contains('is-active')
+          || Boolean(el.querySelector('.is-active'))
+        ); // 现在正在刷第几个（从0开始）
+        if (this.activateIndex < 0) {
+          panel.warn('未能定位当前目录激活项，已停止自动切换');
+          Store.clearPendingAutoStart();
+          panel.resetStartButton('开始刷课');
+          return;
+        }
+        await this.handleNext(this.activateIndex + 1, previousLeafId || currentRoute?.leafId || '');
       }
     }
 
@@ -2592,78 +2999,280 @@ ${ocrText}
 
     async handleMedia(route) {
       const title = AiWorkspace.getActiveLeafTitle() || `${route.type} ${route.leafId}`;
+      const startLeafEl = document.querySelector('.leaf-item.is-active');
       panel.log(`开始播放：${title}`);
       const ready = await Utils.poll(() => Boolean(AiWorkspace.getMedia()), { interval: 500, timeout: 20000 });
-      if (Session.isStopped()) return false;
+      if (Session.isStopped()) return { ok: false, routeChanged: false };
       let media = AiWorkspace.getMedia();
       if (!ready || !media) {
         panel.log('未找到视频/音频元素，停止当前轮次');
-        return false;
+        return { ok: false, routeChanged: false };
       }
 
+      // 短暂等待元数据与顶部完成度状态栏渲染稳定，避免刚切节时误读上一节的“已完成”
+      await Utils.poll(() => {
+        const curMedia = AiWorkspace.getMedia();
+        if (curMedia) media = curMedia;
+        return Boolean((media && media.readyState >= 1) || AiWorkspace.getVideoProgressInfo(media).found);
+      }, { interval: 250, timeout: 3000 });
+      if (Session.isStopped()) return { ok: false, routeChanged: false };
+
+      const initialProgress = AiWorkspace.getVideoProgressInfo(media);
+      if (initialProgress.deadlinePassed) {
+        panel.log(`${title} 已过考核截止时间，进度不再增加，跳过`);
+        return { ok: true, routeChanged: false };
+      }
+      if (initialProgress.done) {
+        // 二次确认（800ms 后复核仍在同一节且仍为已完成），规避 SPA 切换瞬间的旧 DOM 残留
+        await Utils.sleep(800);
+        if (Session.isStopped()) return { ok: false, routeChanged: false };
+        const confirmedRoute = AiWorkspace.getRoute();
+        const confirmedProgress = AiWorkspace.getVideoProgressInfo(AiWorkspace.getMedia() || media);
+        if (confirmedRoute?.leafId === route.leafId && confirmedProgress.done) {
+          panel.log(`✅ ${title} 完成度已达 100%（${confirmedProgress.text}），跳过并准备跳转下一节`);
+          return { ok: true, routeChanged: false };
+        }
+      }
+
+      const requireFull = Store.getFlowConf().requireFullCompletion;
+      const isAudio = media.tagName.toLowerCase() === 'audio';
       const playbackState = { completed: false };
       const shouldResume = () => !playbackState.completed;
+
+      // 完成度未满 100% 时强制从 00:00 开始播放，避免播放器从后半段断点续播导致前面漏看
+      if (requireFull) {
+        const initialTime = Number(media.currentTime || 0);
+        if (initialTime > 1.5) {
+          panel.log(`${title} 当前完成度未满 100%（${initialProgress.text || '未完成'}），从 ${Utils.formatSeconds(initialTime)} 重置回 00:00 从头播放`);
+        }
+        Player.seekToStart(media);
+      }
+
       let stopObserve = () => { };
-      if (media.tagName.toLowerCase() === 'video') {
+      if (!isAudio) {
         Player.applySpeed(media);
         Player.mute();
         stopObserve = Player.blockPause(media, shouldResume);
       } else {
         Player.applySpeed(media, true);
       }
+
+      let endedMedia = null;
+      let endedFlag = false;
+      let wasNearEnd = false;
+      const onEnded = () => {
+        endedFlag = true;
+      };
+      const bindEndedListener = target => {
+        if (target === endedMedia) return;
+        if (endedMedia) endedMedia.removeEventListener('ended', onEnded);
+        endedMedia = target || null;
+        if (endedMedia) endedMedia.addEventListener('ended', onEnded);
+      };
+      bindEndedListener(media);
+
       const stopKeepAlive = AiWorkspace.keepAlive(shouldResume);
+      const rewindGuard = requireFull
+        ? Player.createRewindGuard(media, {
+          isDone: () => playbackState.completed || AiWorkspace.getVideoProgressInfo(media).done,
+          onRewind: jumpedTo => {
+            endedFlag = false;
+            wasNearEnd = false;
+            panel.log(`检测到播放器恢复历史进度（${Utils.formatSeconds(jumpedTo)}），已重置回 00:00 从头播放`);
+          }
+        })
+        : null;
+
       const rateConf = Store.getRateConf();
-      panel.log(`已接管播放器：${media.tagName.toLowerCase()}，目标倍速 ${rateConf.targetRate}x，静音开启；按钮设速:${rateConf.buttonSetEnabled ? '开' : '关'} 直设倍速:${rateConf.directSetEnabled ? '开' : '关'} 倍速保活:${rateConf.keepAliveEnabled ? '开' : '关'} 回写拦截:${rateConf.ratechangeBlockEnabled ? '开' : '关'}`);
+      const progressSummary = initialProgress.found ? `，当前${initialProgress.text}` : '';
+      panel.log(`已接管播放器：${media.tagName.toLowerCase()}，目标倍速 ${rateConf.targetRate}x，静音开启；按钮设速:${rateConf.buttonSetEnabled ? '开' : '关'} 直设倍速:${rateConf.directSetEnabled ? '开' : '关'} 倍速保活:${rateConf.keepAliveEnabled ? '开' : '关'} 回写拦截:${rateConf.ratechangeBlockEnabled ? '开' : '关'}${progressSummary}`);
+
       try {
         let startTime = Number(media.currentTime || 0);
+        let playRetryAt = 0;
         const started = await Utils.poll(() => {
           const currentMedia = AiWorkspace.getMedia();
-          if (currentMedia) media = currentMedia;
+          if (currentMedia && currentMedia !== media) {
+            media = currentMedia;
+            bindEndedListener(media);
+            rewindGuard?.attach(media);
+          }
           if (!media) return false;
+          if (AiWorkspace.getVideoProgressInfo(media).done) return true;
           const currentTime = Number(media.currentTime || 0);
-          return currentTime > startTime + 0.5 || (!media.paused && media.readyState >= 2 && currentTime > startTime + 0.2);
+          if (currentTime < startTime) startTime = currentTime;
+          if (media.paused && Date.now() - playRetryAt > 2000) {
+            playRetryAt = Date.now();
+            media.play().catch(() => { });
+          }
+          return currentTime > startTime + 0.5 || (!media.paused && media.readyState >= 2 && currentTime >= startTime);
         }, { interval: 500, timeout: 15000 });
         if (!started) {
           if (!Session.isStopped()) panel.log('未确认到视频实际开始播放，停止当前轮次');
-          return false;
+          return { ok: false, routeChanged: false };
         }
-        startTime = Number(media.currentTime || 0);
 
-        let resolveEnded;
-        const endedPromise = new Promise(resolve => {
-          resolveEnded = resolve;
-        });
-        const onEnded = () => {
-          playbackState.completed = true;
-          resolveEnded(true);
+        const MAX_REPLAYS = 5;
+        const END_GRACE_MS = 6000;
+        let replayCount = 0;
+        let everSawProgress = initialProgress.found;
+        let lastProgress = initialProgress;
+        let lastLoggedProgress = initialProgress.text || '';
+        let hasPlayedForward = false;
+        let passStart = Date.now();
+
+        const calcPassTimeout = target => {
+          const duration = Number(target?.duration || 0);
+          return Number.isFinite(duration) && duration > 0 ? Math.max(duration * 2000, 60_000) : 180_000;
         };
-        media.addEventListener('ended', onEnded);
-        const done = await Promise.race([
-          endedPromise,
-          Utils.poll(() => {
-            if (playbackState.completed) return true;
-            const currentMedia = AiWorkspace.getMedia();
-            if (currentMedia) media = currentMedia;
-            if (AiWorkspace.isPlayerDone(media, { startTime, minPlayedDelta: 3 })) {
-              playbackState.completed = true;
-              return true;
+
+        while (!Session.isStopped()) {
+          Utils.dismissPopups();
+
+          const currentRoute = AiWorkspace.getRoute();
+          if (!currentRoute || currentRoute.leafId !== route.leafId) {
+            // 若在播完瞬间被播放器自动切走且原视频完成度仍未满 100%，尝试切回并从头补看
+            if (!RateUnlock.isUserGesture() && wasNearEnd && everSawProgress && requireFull
+              && !lastProgress.done && replayCount < MAX_REPLAYS && startLeafEl && document.contains(startLeafEl)) {
+              replayCount++;
+              panel.log(`⚠️ ${title} 完成度未满 100% 时页面自动切走，正在切回并第 ${replayCount}/${MAX_REPLAYS} 次从头补看...`);
+              startLeafEl.click();
+              const returned = await Utils.poll(() => AiWorkspace.getRoute()?.leafId === route.leafId && Boolean(AiWorkspace.getMedia()), { interval: 400, timeout: 6000 });
+              if (returned && !Session.isStopped()) {
+                media = AiWorkspace.getMedia();
+                bindEndedListener(media);
+                endedFlag = false;
+                wasNearEnd = false;
+                hasPlayedForward = false;
+                Player.seekToStart(media);
+                rewindGuard?.reset(media);
+                Player.applySpeed(media, isAudio);
+                media.play().catch(() => { });
+                passStart = Date.now();
+                continue;
+              }
             }
-            return false;
-          }, { interval: 1000, timeout: await Utils.getDDL() })
-        ]);
-        media.removeEventListener('ended', onEnded);
-        playbackState.completed = true;
-        if (!done) {
-          if (!Session.isStopped()) panel.log('等待播放完成超时，停止当前轮次');
-          return false;
+            panel.log('检测到页面已切换到其他任务点，停止当前视频监控');
+            return { ok: false, routeChanged: true };
+          }
+
+          const currentMedia = AiWorkspace.getMedia();
+          if (currentMedia && currentMedia !== media) {
+            media = currentMedia;
+            bindEndedListener(media);
+            rewindGuard?.attach(media);
+            Player.applySpeed(media, isAudio);
+          }
+
+          const progress = AiWorkspace.getVideoProgressInfo(media);
+          lastProgress = progress;
+          if (progress.found) {
+            everSawProgress = true;
+            if (progress.text && progress.text !== lastLoggedProgress) {
+              lastLoggedProgress = progress.text;
+              if (!progress.done) {
+                panel.log(`${title} 进度更新：${progress.text}`);
+              }
+            }
+          }
+          if (progress.deadlinePassed) {
+            panel.log(`${title} 已过考核截止时间，进度不再增加，跳过`);
+            playbackState.completed = true;
+            return { ok: true, routeChanged: false };
+          }
+          if (progress.done) {
+            panel.log(`✅ ${title} 完成度已达 100%（${progress.text}），准备跳转下一节`);
+            playbackState.completed = true;
+            return { ok: true, routeChanged: false };
+          }
+
+          const cur = Number(media?.currentTime || 0);
+          const dur = Number(media?.duration || 0);
+          if (cur >= Math.min(3, dur > 0 ? dur * 0.3 : 3)) {
+            hasPlayedForward = true;
+          }
+          const display = document.querySelector('.xt_video_player_current_time_display')?.innerText?.trim() || '';
+          const [curDisp, totDisp] = display.split(' / ').map(t => t?.trim());
+          const displayAtEnd = Boolean(hasPlayedForward && curDisp && totDisp && curDisp === totDisp);
+          const nearEnd = Boolean(
+            (endedFlag && (media?.ended || Player.isNearEnd(media, 2)))
+            || media?.ended
+            || (hasPlayedForward && Player.isNearEnd(media, 0.8))
+            || displayAtEnd
+          );
+          if (nearEnd) {
+            wasNearEnd = true;
+            // 视频播完后先留出心跳宽限期，等待完成度更新为 100% / 已完成
+            const graceMs = everSawProgress ? END_GRACE_MS : 3000;
+            const graceStart = Date.now();
+            while (Date.now() - graceStart < graceMs && !Session.isStopped()) {
+              Utils.dismissPopups();
+              if (AiWorkspace.getRoute()?.leafId !== route.leafId) break;
+              const latest = AiWorkspace.getVideoProgressInfo(AiWorkspace.getMedia() || media);
+              if (latest.found) {
+                everSawProgress = true;
+                lastProgress = latest;
+              }
+              if (latest.deadlinePassed) {
+                panel.log(`${title} 已过考核截止时间，进度不再增加，跳过`);
+                playbackState.completed = true;
+                return { ok: true, routeChanged: false };
+              }
+              if (latest.done) {
+                panel.log(`✅ ${title} 完成度已达 100%（${latest.text}），准备跳转下一节`);
+                playbackState.completed = true;
+                return { ok: true, routeChanged: false };
+              }
+              await Utils.sleep(500);
+            }
+            if (Session.isStopped()) return { ok: false, routeChanged: false };
+            if (AiWorkspace.getRoute()?.leafId !== route.leafId) continue;
+
+            // 未启用严格100%模式，或该页面确实不存在完成度指标时按播完处理
+            if (!requireFull || !everSawProgress) {
+              panel.log(`${title} 播放完成`);
+              playbackState.completed = true;
+              return { ok: true, routeChanged: false };
+            }
+
+            if (replayCount >= MAX_REPLAYS) {
+              panel.warn(`${title} 已从头重播 ${MAX_REPLAYS} 次，但完成度仍未达到 100%（当前：${lastProgress.text || '未完成'}），已停止自动跳转，请人工检查`);
+              playbackState.completed = true;
+              return { ok: false, routeChanged: false };
+            }
+            replayCount++;
+            panel.log(`🔄 ${title} 视频已播完但完成度未满 100%（当前：${lastProgress.text || '未完成'}），第 ${replayCount}/${MAX_REPLAYS} 次从 00:00 重播...`);
+            endedFlag = false;
+            wasNearEnd = false;
+            hasPlayedForward = false;
+            Player.seekToStart(media);
+            rewindGuard?.reset(media);
+            Player.applySpeed(media, isAudio);
+            media.play().catch(() => { });
+            passStart = Date.now();
+            continue;
+          }
+
+          if (media && media.paused && !media.ended && !Player.isNearEnd(media, 0.8)) {
+            media.play().catch(() => { });
+          }
+
+          if (Date.now() - passStart > calcPassTimeout(media)) {
+            panel.warn(`${title} 等待完成度达到 100% 超时（当前：${lastProgress.text || '未知'}），已停止自动跳转`);
+            playbackState.completed = true;
+            return { ok: false, routeChanged: false };
+          }
+
+          await Utils.sleep(500);
         }
+        return { ok: false, routeChanged: false };
       } finally {
+        playbackState.completed = true;
+        bindEndedListener(null);
+        rewindGuard?.stop();
         stopObserve();
         stopKeepAlive();
       }
-
-      panel.log(`${title} 播放完成`);
-      return true;
     }
 
     // 提交后等待页面自动切到下一题并完成渲染：期间不点击任何切题按钮，避免重复切题触发风控
@@ -2866,7 +3475,7 @@ ${ocrText}
     }
 
     // 直接在ai-workspace页面处理课程的逻辑
-    async handleNext(count) {
+    async handleNext(count, previousLeafId = '') {
       if (Session.isStopped()) return;
       if (count >= this.source.length) {
         panel.log('课程刷完啦 🎉');
@@ -2874,9 +3483,20 @@ ${ocrText}
         Store.clearPendingAutoStart();
         return;
       }
-      this.source[count].firstChild.click();
-      await Utils.sleep(2000);
-      await this.run(false)
+      const leafBox = this.source[count];
+      const clickTarget = leafBox?.querySelector('.leaf-item') || leafBox?.firstElementChild || leafBox;
+      clickTarget?.click();
+      // 等待路由真正切到新节后再继续，避免读到上一节的残留完成度状态
+      if (previousLeafId) {
+        await Utils.poll(() => {
+          const nextRoute = AiWorkspace.getRoute();
+          return Boolean(nextRoute?.leafId && nextRoute.leafId !== previousLeafId);
+        }, { interval: 300, timeout: 6000 });
+        await Utils.sleep(1000);
+      } else {
+        await Utils.sleep(2000);
+      }
+      await this.run(false);
     }
 
     async run(preventScreenCheckSwitch = true) {
@@ -2892,8 +3512,11 @@ ${ocrText}
         return;
       }
       let ok = false;
+      let routeChanged = false;
       if (route.type === 'video' || route.type === 'audio') {
-        ok = await this.handleMedia(route);
+        const mediaResult = await this.handleMedia(route);
+        ok = Boolean(mediaResult?.ok);
+        routeChanged = Boolean(mediaResult?.routeChanged);
       } else if (route.type === 'exercise') {
         ok = await this.handleExercise(route);
       } else {
@@ -2902,10 +3525,23 @@ ${ocrText}
         ok = true;
       }
       if (Session.isStopped()) return;
-      if (!ok) panel.warn(Store.getFlowConf().autoSwitch ? '(该视频可能已经刷完了)，即将跳过开始下一个' : '(该视频可能已经刷完了)');
+      if (routeChanged) {
+        Store.clearPendingAutoStart();
+        panel.resetStartButton('开始刷课');
+        return;
+      }
+      if (!ok) {
+        if ((route.type === 'video' || route.type === 'audio') && Store.getFlowConf().requireFullCompletion) {
+          panel.warn('当前视频未达到 100% 完成度或播放异常，已停止自动跳转，请检查后重试');
+          Store.clearPendingAutoStart();
+          panel.resetStartButton('开始刷课');
+          return;
+        }
+        panel.warn(Store.getFlowConf().autoSwitch ? '(该任务点处理异常)，即将跳过开始下一个' : '(该任务点处理异常)');
+      }
       // 继续下一个任务点/界面；关闭自动切换时停留当前页面，避免切换后抓取失败
       if (haltIfNoAutoSwitch(ok ? '当前任务点处理完成' : '当前任务点处理结束')) return;
-      await this.autoSelect()
+      await this.autoSelect(route.leafId);
     }
   }
 

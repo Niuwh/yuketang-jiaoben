@@ -16,7 +16,7 @@ UI 面板实例 `panel` 为全局单例，各模块直接引用，不逐层传�
 ### UI 面板（createPanel）
 
 - 悬浮 iframe 面板：日志输出（log/warn/error）、拖动与最小化、底部按钮（脚本设置/清除课程进度缓存/开始刷课/停止刷课/重新加载）。
-- 脚本设置四组配置：AI 接入（URL/Key/Model/接口格式/鉴权方式）、功能开关（AI 答题/OCR/自动评论）、视频倍速（目标倍速与各修改点开关）、刷课流程（自动切换任务点、停止后还原修改）；保存经 `Store.set*Conf` 持久化到 localStorage。
+- 脚本设置四组配置：AI 接入（URL/Key/Model/接口格式/鉴权方式）、功能开关（AI 答题/OCR/自动评论）、视频倍速（目标倍速与各修改点开关）、刷课流程（未满 100% 从头播放达 100% 跳转、自动切换任务点、停止后还原修改）；保存经 `Store.set*Conf` 持久化到 localStorage。
 
 ### 配置与会话（Config、Store、Session）
 
@@ -57,9 +57,9 @@ UI 面板实例 `panel` 为全局单例，各模块直接引用，不逐层传�
 
 ### 公共工具
 
-- `Utils`：`sleep`/`poll`/`safeJSONParse`/`isProgressDone`/`getCurrentClassroomId`/`returnUrl`/`isSupportedLearningPage`/`waitForMountTarget`/`getDDL`/`dismissPopups`。
-- `AiWorkspace`：路由解析（`getRoute`）、媒体选取（`getMedia`）、播放完成判定（`isPlayerDone`）、作业定位（`getExerciseContainer`/`getExerciseQuestionBody`/`getExerciseQuestionTabs`/`isExerciseAnswered`/`getExerciseOptions`/`getExerciseFingerprint`/`confirmSubmitDialog`）、可见性与文本规范化（`isVisibleElement`/`normalizeText`）。
-- `Player`：`isNearEnd`/`mute`/`waitForEnd`。
+- `Utils`：`sleep`/`poll`/`safeJSONParse`/`isProgressDone`（严格匹配 100% 或已完成）/`formatSeconds`/`getCurrentClassroomId`/`returnUrl`/`isSupportedLearningPage`/`waitForMountTarget`/`getDDL`/`dismissPopups`。
+- `AiWorkspace`：路由解析（`getRoute`）、媒体选取（`getMedia`）、顶部状态栏完成度识别（`getSidebarRoot`/`getMainContentRoot`/`parseProgressText`/`getVideoProgressInfo`）、播放完成判定（`isPlayerDone`）、作业定位（`getExerciseContainer`/`getExerciseQuestionBody`/`getExerciseQuestionTabs`/`isExerciseAnswered`/`getExerciseOptions`/`getExerciseFingerprint`/`confirmSubmitDialog`）、可见性与文本规范化（`isVisibleElement`/`normalizeText`）。
+- `Player`：`isNearEnd`/`seekToStart`/`createRewindGuard`（起播拦截断点跳转）/`waitForProgressDone`（未满 100% 自动从头重播）/`mute`/`waitForEnd`。
 
 ### 启动与会话控制（boot、start、stopBrushing）
 
