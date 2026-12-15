@@ -1194,19 +1194,85 @@
       const currentTime = Number(media.currentTime || 0);
       return Number.isFinite(duration) && duration > 1 && currentTime > 0 && duration - currentTime <= threshold;
     },
+    // 启动并维持当前媒体播放：暂停时尝试 play()，被拒或稍后被页面暂停时按间隔重试；停止/结束/近结尾即不再尝试
+    // 返回的 kick 供保活 tick 在未处于退避等待时检查暂停态，stop 会取消尚未触发的重试并阻止迟到的 Promise 再排程
+    startPlayback(media, shouldRun = () => true, { retryDelay = 3000, maxAttempts = Infinity } = {}) {
+      if (!media) return { kick() { }, stop() { } };
+      // 绑定创建时的会话代次：即使 legacy 调用方丢弃返回的控制器，停止或重启后旧重试也会永久失效
+      const sessionToken = Session.current();
+      let stopped = false;
+      let retryTimer = 0;
+      let playPending = false;
+      let failureLogged = false;
+      let attempts = 0;
+      const allowed = () => !stopped && shouldRun() && Session.isActive(sessionToken)
+        && media.isConnected !== false && !media.ended && !this.isNearEnd(media);
+      const scheduleRetry = () => {
+        if (!allowed() || retryTimer || attempts >= maxAttempts) return;
+        retryTimer = setTimeout(() => {
+          retryTimer = 0;
+          attempt();
+        }, retryDelay);
+      };
+      const onPlayFailed = error => {
+        if (!allowed()) return;
+        if (!failureLogged) {
+          failureLogged = true;
+          console.warn('自动播放失败:', error);
+        }
+        scheduleRetry();
+      };
+      const attempt = () => {
+        if (!allowed() || playPending || attempts >= maxAttempts) return;
+        if (media.paused === false && !media.ended) return;
+        playPending = true;
+        attempts += 1;
+        let result;
+        try {
+          result = media.play();
+        } catch (error) {
+          playPending = false;
+          onPlayFailed(error);
+          return;
+        }
+        Promise.resolve(result).then(
+          () => { playPending = false; },
+          error => {
+            playPending = false;
+            onPlayFailed(error);
+          }
+        );
+      };
+      attempt();
+      return {
+        kick() {
+          if (!retryTimer && !playPending) attempt();
+        },
+        stop() {
+          stopped = true;
+          if (retryTimer) {
+            clearTimeout(retryTimer);
+            retryTimer = 0;
+          }
+        }
+      };
+    },
     // 接管媒体并设速：autoplay 为 true 时先启动播放并静音（音频/内嵌视频路径）
-    applySpeed(media, autoplay = false) {
+    applySpeed(media, autoplay = false, { retryDelay = 3000, maxAttempts = 3 } = {}) {
       if (Session.isStopped()) return;
       const conf = Store.getRateConf();
       const target = media || document.querySelector('video') || document.querySelector('audio');
       if (!target) return;
+      let playback = null;
       // 倍速回写拦截必须先于首次设速安装：设速后限速器就会开始回写
       RateUnlock.ensure(target, { takeover: false });
       // 记录原值，停止刷课时还原
       PageRestore.snapshotMedia(target);
       if (autoplay) {
-        target.play();
         target.volume = 0;
+        // 旧版 V2 音频/课堂路线也走受控重试，避免 play() 被拒后产生未处理 Promise 并一直停住
+        // 旧版调用方不接收清理句柄，因此限制重试次数，避免切走后仍无限重试已脱离的媒体
+        playback = this.startPlayback(target, () => true, { retryDelay, maxAttempts });
       }
       const rate = conf.targetRate;
       const rateText = Number(rate).toFixed(2);
@@ -1224,6 +1290,7 @@
       } else if (conf.directSetEnabled) {
         target.playbackRate = rate;
       }
+      return playback;
     },
     mute() {
       if (Session.isStopped()) return;
@@ -1244,23 +1311,14 @@
     },
     // 暂停拦截：刷课期间把 pause 替换为空方法，而非“检测到暂停再自动播放”（后者会与页面暂停互相打架）
     // 停止刷课/视频结束/临近结尾/任务完成时放行真实暂停
-    blockPause(media, shouldResume = () => true) {
+    blockPause(media, shouldResume = () => true, { autoPlay = true, retryDelay = 3000 } = {}) {
       if (!media) return () => { };
       const allowPause = () => Session.isStopped() || media.ended || this.isNearEnd(media) || !shouldResume();
       const releasePause = PauseGuard.install(media, allowPause);
-      // 启动播放（仅需一次；之后页面的暂停动作直接被拦截，无需反复检测恢复）
-      let retryTimer = 0;
-      const startPlay = () => {
-        if (allowPause()) return;
-        media.play().catch(e => {
-          if (allowPause()) return;
-          console.warn('自动播放失败:', e);
-          retryTimer = setTimeout(startPlay, 3000);
-        });
-      };
-      startPlay();
+      // AI 路线由 keepAlive 统一为视频/音频起播；旧版路线保持 blockPause 自己起播并重试
+      const playback = autoPlay ? this.startPlayback(media, shouldResume, { retryDelay }) : null;
       return () => {
-        clearTimeout(retryTimer);
+        playback?.stop();
         releasePause?.();
       };
     },
@@ -1343,13 +1401,14 @@
       const [current, total] = display.split(' / ').map(text => text?.trim());
       return Boolean(playedDelta >= minPlayedDelta && current && total && current === total);
     },
-    keepAlive(shouldResume = () => true) {
+    keepAlive(shouldResume = () => true, { playRetryDelay = 3000 } = {}) {
       // 仅记录当前被本保活持有租约的媒体；旧媒体在切换时主动释放，停止时仅释放自己的租约
       const adopted = new Map();
       const releaseMedia = media => {
         const leases = adopted.get(media);
         if (!leases) return;
         adopted.delete(media);
+        leases.playback?.stop();
         leases.releasePause?.();
         leases.releaseRate?.();
       };
@@ -1364,7 +1423,7 @@
         if (isNewMedia) {
           // 播放器重建/切换媒体时先归还上一媒体的包装，避免 PauseGuard 与 RateUnlock 记录残留
           releaseAll();
-          adopted.set(media, { releasePause: null, releaseRate: null });
+          adopted.set(media, { releasePause: null, releaseRate: null, playback: null });
         }
         const leases = adopted.get(media);
         // 新接管时安装/接管包装；已接管的包装若被“保存设置/手动还原”卸载，则下一拍自动补装
@@ -1383,6 +1442,12 @@
         const rateConf = Store.getRateConf();
         if (rateConf.keepAliveEnabled && rateConf.directSetEnabled) {
           media.playbackRate = rateConf.targetRate;
+        }
+        // 新媒体接管后立即起播；播放被拒时由受控重试器退避重试，之后的 tick 只在非退避等待时检查是否又被暂停
+        if (!leases.playback) {
+          leases.playback = Player.startPlayback(media, shouldResume, { retryDelay: playRetryDelay });
+        } else {
+          leases.playback.kick();
         }
       };
       const timer = setInterval(tick, 500);
@@ -2847,9 +2912,10 @@ ${ocrText}
       if (media.tagName.toLowerCase() === 'video') {
         Player.applySpeed(media);
         Player.mute();
-        stopObserve = Player.blockPause(media, shouldResume);
+        // 视频与音频统一由 keepAlive 的受控起播器负责 play()，暂停拦截只负责吞掉页面的 pause 调用
+        stopObserve = Player.blockPause(media, shouldResume, { autoPlay: false });
       } else {
-        Player.applySpeed(media, true);
+        Player.applySpeed(media);
       }
       const stopKeepAlive = AiWorkspace.keepAlive(shouldResume);
       const rateConf = Store.getRateConf();
@@ -2858,7 +2924,11 @@ ${ocrText}
         let startTime = Number(media.currentTime || 0);
         const started = await Utils.poll(() => {
           const currentMedia = AiWorkspace.getMedia();
-          if (currentMedia) media = currentMedia;
+          // 起播确认期间若播放器重建了媒体，需以新媒体为起点重新判断，避免拿旧 startTime 永久比较失败
+          if (currentMedia && currentMedia !== media) {
+            media = currentMedia;
+            startTime = Number(media.currentTime || 0);
+          }
           if (!media) return false;
           const currentTime = Number(media.currentTime || 0);
           return currentTime > startTime + 0.5 || (!media.paused && media.readyState >= 2 && currentTime > startTime + 0.2);
@@ -2873,17 +2943,28 @@ ${ocrText}
         const endedPromise = new Promise(resolve => {
           resolveEnded = resolve;
         });
-        const onEnded = () => {
+        const onEnded = event => {
+          if (event?.target && event.target !== media) return;
+          const currentMedia = AiWorkspace.getMedia();
+          if (currentMedia && currentMedia !== media) return;
+          if (!currentMedia && media.isConnected === false) return;
           playbackState.completed = true;
           resolveEnded(true);
+        };
+        const trackCurrentMedia = nextMedia => {
+          if (!nextMedia || nextMedia === media) return;
+          media.removeEventListener('ended', onEnded);
+          media = nextMedia;
+          // 新媒体是新的一段播放，从它当前的进度重新计时，避免沿用旧媒体已播放时间
+          startTime = Number(media.currentTime || 0);
+          media.addEventListener('ended', onEnded);
         };
         media.addEventListener('ended', onEnded);
         const done = await Promise.race([
           endedPromise,
           Utils.poll(() => {
             if (playbackState.completed) return true;
-            const currentMedia = AiWorkspace.getMedia();
-            if (currentMedia) media = currentMedia;
+            trackCurrentMedia(AiWorkspace.getMedia());
             if (AiWorkspace.isPlayerDone(media, { startTime, minPlayedDelta: 3 })) {
               playbackState.completed = true;
               return true;

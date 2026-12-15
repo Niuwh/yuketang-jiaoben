@@ -33,7 +33,7 @@ function createFakeMedia({ rate = 1, volume = 0.8, muted = false, defaultMuted =
   });
   media.originalPause = function () { this.pauseCalls += 1; };
   media.pause = media.originalPause;
-  media.play = function () { this.playCalls += 1; return Promise.resolve(); };
+  media.play = function () { this.playCalls += 1; this.paused = false; return Promise.resolve(); };
   return media;
 }
 
