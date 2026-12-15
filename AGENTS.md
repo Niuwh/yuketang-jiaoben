@@ -2,9 +2,10 @@
 
 ## 项目概况
 
-- 雨课堂（yuketang.cn 及各院校域名）自动刷课的 Tampermonkey 油猴脚本，单文件 `yuketang.js`，IIFE 结构，无构建与测试体系；改动后导入油猴即可生效。
+- 雨课堂（yuketang.cn 及各院校域名）自动刷课的 Tampermonkey 油猴脚本，主体为单文件 `yuketang.js`，IIFE 结构，无构建步骤；改动后导入油猴即可生效。`tests/` 下提供零依赖 Node.js 回归测试。
 - 注释、日志与提交信息使用简体中文。
 - 版本号在 `Config.version`，发布时同步更新 `releaseLog.md` 与 `README.md`。
+- 修改后用 `npm run check` 校验语法、`npm test` 运行回归测试；测试只在 Node.js 环境经 `module.exports` 导出内部对象，浏览器/油猴环境继续自动执行 `boot()`。
 
 ## 代码结构
 
@@ -22,7 +23,7 @@ UI 面板实例 `panel` 为全局单例，各模块直接引用，不逐层传�
 
 - `Config`：版本号、默认倍速、PPT 翻页间隔、localStorage 键名。
 - `Store`：刷课进度缓存（`getProgress`/`setProgress`/`removeProgress`）、AI/功能/倍速/流程配置读写、跨页自动续跑标记（`setPendingAutoStart`/`getPendingAutoStart`/`clearPendingAutoStart`）、pro/lms 集数计数。
-- `Session`：停止状态持久化（`isStopped`/`begin`/`stop`），重新加载或其它标签页不自动恢复刷课。
+- `Session`：停止状态持久化（`isStopped`/`begin`/`stop`），重新加载或其它标签页不自动恢复刷课；`sessionEpoch` 在每次开始/停止时轮换，`isActive(token)` 让旧 Runner 的等待/轮询/重试在停止后立即重启时也不会复活。
 
 ### 视频倍速（Player.applySpeed、RateUnlock、AiWorkspace.keepAlive）
 
@@ -45,8 +46,11 @@ UI 面板实例 `panel` 为全局单例，各模块直接引用，不逐层传�
 - `resolveAnswerMode`：按 OCR 开关选择 ocr（截图经 Tesseract 识别）或 vision（截图直传多模态）路径。
 - `capture`/`recognize`/`toImagePayload`/`prepareQuestion`：html2canvas 按元素尺寸动态缩放截图、复用单个 Tesseract worker 做 OCR、截图压缩为 JPEG 负载、按模式产出题目输入。
 - `buildTextPrompt`/`buildVisionPrompt`：两种答题提示词。
-- `askAI`：`GM_xmlhttpRequest` 调用 OpenAI/Anthropic 格式接口（bearer/x-api-key 鉴权）。
-- `autoSelectAndSubmit`：解析"正确答案："格式的响应，复用调用方传入的选项元素勾选、补发 `change` 事件（兼容站点恢复草稿勾选态但不记录答案）并提交；点选项/提交之间用 `Utils.humanClick` 加入随机延迟错开动作，返回 `{ selected, submitted, fingerprint }`（提交前指纹用于判断页面是否自动切题）。
+- `parseAnswer`/`validateAnswer`：提取最后一个明确答案，兼容 Markdown 加粗与“为/是/：”等写法，跳过“错误答案”等干扰项；校验字母范围与单选题只能有一个答案。
+- `extractResponseText`/`requestAI`：统一调用 OpenAI/Anthropic 兼容接口，支持 Anthropic 多文本块并忽略 thinking 块；认证头、题目与响应正文不写入控制台日志。
+- `askAI`：读取并清洗 AI 配置（bearer/x-api-key 鉴权），通过 `requestAI` 发送请求；`Session.stop()` 会中止在途请求。
+- `autoSelectAndSubmit`：解析答案后复用调用方传入的选项元素勾选、补发 `change` 事件（兼容站点恢复草稿勾选态但不记录答案），并重新读取最终勾选态，全部符合目标后才点击提交；`Utils.humanClick` 支持停止时取消尚未发出的点击，返回 `{ selected, submitted, fingerprint, reason?, stopped? }`（提交前指纹用于判断页面是否自动切题）。
+- 新版 `solveExerciseQuestion` 将请求、解析、勾选核验视为同一次尝试，失败会重新请求；仅核验通过并已提交的答案写入缓存，停止、失败或缺少提交按钮时立即收尾。旧版 V2 `handleHomework` 同样响应停止并在重试耗尽或缺提交按钮时停住，不跳过未答题目。`AiWorkspaceRunner` 在任何题目失败时设置 `shouldStop` 并留在当前任务点，不再自动切下一个任务。
 
 ### 页面流程（三个 Runner）
 
