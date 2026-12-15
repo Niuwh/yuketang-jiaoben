@@ -41,7 +41,8 @@
       rate: 'ykt_rate_conf', // 视频倍速配置：目标倍速与各解锁限制修改点开关
       flow: 'ykt_flow_conf', // 刷课流程配置：自动切换任务点/界面、停止后还原修改
       pendingAutoStart: 'ykt_pending_auto_start',
-      userStopped: 'ykt_user_stopped' // 用户已点击停止刷课（持久化，防止重新加载后自动恢复）
+      userStopped: 'ykt_user_stopped', // 用户已点击停止刷课（持久化，防止重新加载后自动恢复）
+      sessionEpoch: 'ykt_session_epoch' // 每轮开始/停止都会轮换，旧 Runner 的异步回调不能借重启复活
     }
   };
 
@@ -49,15 +50,21 @@
     // 短暂睡眠，等待网页加载
     sleep: (ms = 1000) => new Promise(resolve => setTimeout(resolve, ms)),
     // 模拟一次带间隔的鼠标点击：按下/抬起/点击错开几十毫秒，降低连续合成动作触发风控的概率
-    async humanClick(element) {
-      if (!element) return;
+    async humanClick(element, shouldAbort = null) {
+      if (!element) return false;
       const view = element.ownerDocument?.defaultView || window;
       const mouse = type => element.dispatchEvent(new view.MouseEvent(type, { bubbles: true, cancelable: true, view }));
       mouse('mousedown');
       await this.sleep(40 + Math.random() * 60);
+      if (shouldAbort?.()) {
+        mouse('mouseup');
+        return false;
+      }
       mouse('mouseup');
       await this.sleep(40 + Math.random() * 80);
+      if (shouldAbort?.()) return false;
       element.click();
+      return true;
     },
     // 将一个 JSON 字符串解析为 JavaScript 对象
     safeJSONParse(value, fallback) {
@@ -68,12 +75,12 @@
       }
     },
     // 每隔一段时间检查某个条件是否满足（通过 checker 函数），如果满足就成功返回；如果超时仍未满足，就失败返回
-    poll(checker, { interval = 1000, timeout = 20000 } = {}) {
+    poll(checker, { interval = 1000, timeout = 20000, shouldStop = () => Session.isStopped() } = {}) {
       return new Promise(resolve => {
         const start = Date.now();
         const timer = setInterval(() => {
           // 停止刷课后立即中止所有轮询，让流程尽快收尾
-          if (Session.isStopped()) {
+          if (shouldStop()) {
             clearInterval(timer);
             resolve(false);
             return;
@@ -205,12 +212,13 @@
     getAIConf() {
       const raw = localStorage.getItem(Config.storageKeys.ai);
       const saved = Utils.safeJSONParse(raw, {}) || {};
+      const text = (value, fallback) => typeof value === 'string' && value.trim() ? value.trim() : fallback;
       const conf = {
-        url: saved.url ?? "https://api.deepseek.com/chat/completions",
-        key: saved.key ?? "sk-xxxxxxx",
-        model: saved.model ?? "deepseek-chat",
-        apiFormat: saved.apiFormat ?? "openai", // openai 或 anthropic
-        authMethod: saved.authMethod ?? "bearer", // bearer 或 x-api-key
+        url: text(saved.url, "https://api.deepseek.com/chat/completions"),
+        key: text(saved.key, "sk-xxxxxxx"),
+        model: text(saved.model, "deepseek-chat"),
+        apiFormat: saved.apiFormat === "anthropic" ? "anthropic" : "openai", // openai 或 anthropic
+        authMethod: saved.authMethod === "x-api-key" ? "x-api-key" : "bearer", // bearer 或 x-api-key
       };
       localStorage.setItem(Config.storageKeys.ai, JSON.stringify(conf));
       return conf;
@@ -297,11 +305,33 @@
     isStopped() {
       return localStorage.getItem(Config.storageKeys.userStopped) === '1';
     },
+    // 当前会话代次：开始或停止都会轮换，跨标签页也共享；旧异步流程持旧 token 即失效
+    current() {
+      const key = Config.storageKeys.sessionEpoch;
+      let epoch = localStorage.getItem(key);
+      if (!epoch) {
+        epoch = Date.now().toString(36) + '-' + Math.random().toString(36).slice(2);
+        localStorage.setItem(key, epoch);
+      }
+      return epoch;
+    },
+    rotate() {
+      const epoch = Date.now().toString(36) + '-' + Math.random().toString(36).slice(2);
+      localStorage.setItem(Config.storageKeys.sessionEpoch, epoch);
+      return epoch;
+    },
+    isActive(token) {
+      return Boolean(token) && token === this.current() && !this.isStopped();
+    },
     begin() {
       localStorage.removeItem(Config.storageKeys.userStopped);
+      this.rotate();
+      Solver.abortActiveRequests();
     },
     stop() {
       localStorage.setItem(Config.storageKeys.userStopped, '1');
+      this.rotate();
+      Solver.abortActiveRequests();
     }
   };
 
@@ -943,18 +973,27 @@
   // 这里不删除页面的监听（内部数据结构不可靠），而是包装媒体元素自身的 playbackRate setter：
   // 拦截低于目标倍速的非手动回写（限速定时器/事件回调里的回写），用户手势内的手动调速放行。
   const RateUnlock = {
-    // media -> { hadOwn, origDesc }：元素级 playbackRate 包装的还原记录
+    // media -> { hadOwn, origDesc, lease }：元素级 playbackRate 包装的还原记录与当前租约
     // 用 Map 而非 WeakMap：卸载时需要枚举全部已包装元素以还原（记录体积很小，可忽略持有开销）
     installedMedia: new Map(),
+    leaseSeq: 0,
 
     // 幂等安装：同一元素重复调用不叠加包装；必须先于首次设速调用（设速后限速器就开始回写）
-    ensure(media) {
+    // 返回仅属于本次调用的释放函数（无包装时返回 null）；旧租约不能拆除后来者的新包装
+    ensure(media, { takeover = true } = {}) {
       media = media || document.querySelector('video') || document.querySelector('audio');
-      if (!media || !Store.getRateConf().ratechangeBlockEnabled) return false;
-      if (this.installedMedia.has(media)) return true;
+      if (!media || !Store.getRateConf().ratechangeBlockEnabled) return null;
+      const existing = this.installedMedia.get(media);
+      if (existing) {
+        // 被动调用（如 Player.applySpeed）不夺取已有 owner 的租约，避免返回的闭包被丢弃后无人能清理
+        if (!takeover) return null;
+        existing.lease = ++this.leaseSeq;
+        const lease = existing.lease;
+        return () => this.release(media, lease);
+      }
       const ownDesc = Object.getOwnPropertyDescriptor(media, 'playbackRate');
       const desc = ownDesc || Object.getOwnPropertyDescriptor(HTMLMediaElement.prototype, 'playbackRate');
-      if (!desc || typeof desc.get !== 'function' || typeof desc.set !== 'function') return false;
+      if (!desc || typeof desc.get !== 'function' || typeof desc.set !== 'function') return null;
       let interceptLogged = false;
       try {
         Object.defineProperty(media, 'playbackRate', {
@@ -981,10 +1020,24 @@
         });
       } catch (e) {
         console.warn('[倍速] 倍速回写拦截安装失败：', e);
-        return false;
+        return null;
       }
-      this.installedMedia.set(media, { hadOwn: !!ownDesc, origDesc: ownDesc || null });
+      const record = { hadOwn: !!ownDesc, origDesc: ownDesc || null, lease: ++this.leaseSeq };
+      this.installedMedia.set(media, record);
       console.log(`[倍速] 倍速回写拦截已启用：低于 ${Store.getRateConf().targetRate}x 的非手动回写将被拦截`);
+      const lease = record.lease;
+      return () => this.release(media, lease);
+    },
+
+    // 仅释放匹配当前租约的包装；新会话/新 owner 接管后，旧清理调用会自然失效
+    release(media, lease) {
+      const record = this.installedMedia.get(media);
+      if (!record || record.lease !== lease) return false;
+      try {
+        if (record.hadOwn && record.origDesc) Object.defineProperty(media, 'playbackRate', record.origDesc);
+        else delete media.playbackRate;
+      } catch (_) { /* 单个还原失败不影响清理记录 */ }
+      this.installedMedia.delete(media);
       return true;
     },
 
@@ -1013,21 +1066,25 @@
   // 不采用“检测到暂停再自动播放”（会与页面的暂停逻辑互相打架），而是包装 pause 方法：
   // 刷课进行中直接吞掉暂停动作；停止刷课/视频结束/临近结尾/任务完成时放行真实暂停。
   const PauseGuard = {
-    // media -> { hadOwn, origPause, allowPause }：元素级 pause 包装的还原记录与放行判定
+    // media -> { hadOwn, origPause, allowPause, lease }：元素级 pause 包装的还原记录、放行判定与当前租约
     // 用 Map 而非 WeakMap：卸载时需要枚举全部已包装元素以还原（记录体积很小，可忽略持有开销）
     installed: new Map(),
+    leaseSeq: 0,
 
     // 幂等安装：同一元素重复调用不叠加包装，仅更新放行判定（随任务轮换更新 shouldResume）
+    // 返回仅属于本次安装/更新的释放函数（无有效 pause 时返回 null），避免旧任务清理误拆新任务的包装
     install(media, allowPause = () => true) {
-      if (!media) return false;
+      if (!media) return null;
       const record = this.installed.get(media);
       if (record) {
         record.allowPause = allowPause;
-        return true;
+        record.lease = ++this.leaseSeq;
+        const lease = record.lease;
+        return () => this.release(media, lease);
       }
       const hadOwn = Object.prototype.hasOwnProperty.call(media, 'pause');
       const origPause = media.pause;
-      if (typeof origPause !== 'function') return false;
+      if (typeof origPause !== 'function') return null;
       let interceptLogged = false;
       try {
         media.pause = function () {
@@ -1041,9 +1098,19 @@
         };
       } catch (e) {
         console.warn('[暂停] 暂停拦截安装失败：', e);
-        return false;
+        return null;
       }
-      this.installed.set(media, { hadOwn, origPause, allowPause });
+      const saved = { hadOwn, origPause, allowPause, lease: ++this.leaseSeq };
+      this.installed.set(media, saved);
+      const lease = saved.lease;
+      return () => this.release(media, lease);
+    },
+
+    // 只有仍持有当前租约的 owner 才能还原包装；被后来者接管时旧清理函数为空操作
+    release(media, lease) {
+      const record = this.installed.get(media);
+      if (!record || record.lease !== lease) return false;
+      this.uninstall(media);
       return true;
     },
 
@@ -1127,19 +1194,85 @@
       const currentTime = Number(media.currentTime || 0);
       return Number.isFinite(duration) && duration > 1 && currentTime > 0 && duration - currentTime <= threshold;
     },
+    // 启动并维持当前媒体播放：暂停时尝试 play()，被拒或稍后被页面暂停时按间隔重试；停止/结束/近结尾即不再尝试
+    // 返回的 kick 供保活 tick 在未处于退避等待时检查暂停态，stop 会取消尚未触发的重试并阻止迟到的 Promise 再排程
+    startPlayback(media, shouldRun = () => true, { retryDelay = 3000, maxAttempts = Infinity } = {}) {
+      if (!media) return { kick() { }, stop() { } };
+      // 绑定创建时的会话代次：即使 legacy 调用方丢弃返回的控制器，停止或重启后旧重试也会永久失效
+      const sessionToken = Session.current();
+      let stopped = false;
+      let retryTimer = 0;
+      let playPending = false;
+      let failureLogged = false;
+      let attempts = 0;
+      const allowed = () => !stopped && shouldRun() && Session.isActive(sessionToken)
+        && media.isConnected !== false && !media.ended && !this.isNearEnd(media);
+      const scheduleRetry = () => {
+        if (!allowed() || retryTimer || attempts >= maxAttempts) return;
+        retryTimer = setTimeout(() => {
+          retryTimer = 0;
+          attempt();
+        }, retryDelay);
+      };
+      const onPlayFailed = error => {
+        if (!allowed()) return;
+        if (!failureLogged) {
+          failureLogged = true;
+          console.warn('自动播放失败:', error);
+        }
+        scheduleRetry();
+      };
+      const attempt = () => {
+        if (!allowed() || playPending || attempts >= maxAttempts) return;
+        if (media.paused === false && !media.ended) return;
+        playPending = true;
+        attempts += 1;
+        let result;
+        try {
+          result = media.play();
+        } catch (error) {
+          playPending = false;
+          onPlayFailed(error);
+          return;
+        }
+        Promise.resolve(result).then(
+          () => { playPending = false; },
+          error => {
+            playPending = false;
+            onPlayFailed(error);
+          }
+        );
+      };
+      attempt();
+      return {
+        kick() {
+          if (!retryTimer && !playPending) attempt();
+        },
+        stop() {
+          stopped = true;
+          if (retryTimer) {
+            clearTimeout(retryTimer);
+            retryTimer = 0;
+          }
+        }
+      };
+    },
     // 接管媒体并设速：autoplay 为 true 时先启动播放并静音（音频/内嵌视频路径）
-    applySpeed(media, autoplay = false) {
+    applySpeed(media, autoplay = false, { retryDelay = 3000, maxAttempts = 3 } = {}) {
       if (Session.isStopped()) return;
       const conf = Store.getRateConf();
       const target = media || document.querySelector('video') || document.querySelector('audio');
       if (!target) return;
+      let playback = null;
       // 倍速回写拦截必须先于首次设速安装：设速后限速器就会开始回写
-      RateUnlock.ensure(target);
+      RateUnlock.ensure(target, { takeover: false });
       // 记录原值，停止刷课时还原
       PageRestore.snapshotMedia(target);
       if (autoplay) {
-        target.play();
         target.volume = 0;
+        // 旧版 V2 音频/课堂路线也走受控重试，避免 play() 被拒后产生未处理 Promise 并一直停住
+        // 旧版调用方不接收清理句柄，因此限制重试次数，避免切走后仍无限重试已脱离的媒体
+        playback = this.startPlayback(target, () => true, { retryDelay, maxAttempts });
       }
       const rate = conf.targetRate;
       const rateText = Number(rate).toFixed(2);
@@ -1157,40 +1290,39 @@
       } else if (conf.directSetEnabled) {
         target.playbackRate = rate;
       }
+      return playback;
     },
     mute() {
       if (Session.isStopped()) return;
       const muteBtn = document.querySelector('#video-box > div > xt-wrap > xt-controls > xt-inner > xt-volumebutton > xt-icon');
-      if (muteBtn) muteBtn.click();
       const video = document.querySelector('video');
-      if (video) {
-        PageRestore.snapshotMedia(video);
-        video.volume = 0;
+      if (!video) {
+        // 找不到媒体元素时保留旧兜底：尝试原生按钮；正常路径必须能拍到原始状态再操作
+        if (muteBtn) muteBtn.click();
+        return;
       }
+      // 先记录原始状态，再触碰原生按钮：按钮会同步切换 muted，旧顺序会把改后的值当成原值
+      PageRestore.snapshotMedia(video);
+      // 原生按钮是 toggle，只在当前未静音时点一次；重复调用走幂等直设，避免又把静音解除
+      if (muteBtn && !video.muted) muteBtn.click();
+      if (Session.isStopped()) return;
+      video.muted = true;
+      video.volume = 0;
     },
     // 暂停拦截：刷课期间把 pause 替换为空方法，而非“检测到暂停再自动播放”（后者会与页面暂停互相打架）
     // 停止刷课/视频结束/临近结尾/任务完成时放行真实暂停
-    blockPause(media, shouldResume = () => true) {
+    blockPause(media, shouldResume = () => true, { autoPlay = true, retryDelay = 3000 } = {}) {
       if (!media) return () => { };
       const allowPause = () => Session.isStopped() || media.ended || this.isNearEnd(media) || !shouldResume();
-      PauseGuard.install(media, allowPause);
-      // 启动播放（仅需一次；之后页面的暂停动作直接被拦截，无需反复检测恢复）
-      let retryTimer = 0;
-      const startPlay = () => {
-        if (allowPause()) return;
-        media.play().catch(e => {
-          if (allowPause()) return;
-          console.warn('自动播放失败:', e);
-          retryTimer = setTimeout(startPlay, 3000);
-        });
-      };
-      startPlay();
+      const releasePause = PauseGuard.install(media, allowPause);
+      // AI 路线由 keepAlive 统一为视频/音频起播；旧版路线保持 blockPause 自己起播并重试
+      const playback = autoPlay ? this.startPlayback(media, shouldResume, { retryDelay }) : null;
       return () => {
-        clearTimeout(retryTimer);
-        PauseGuard.uninstall(media);
+        playback?.stop();
+        releasePause?.();
       };
     },
-    waitForEnd(media, timeout = 0) {
+    waitForEnd(media, timeout = 0, shouldAbort = () => Session.isStopped()) {
       return new Promise(resolve => {
         if (!media) return resolve();
         if (media.ended) return resolve();
@@ -1205,7 +1337,7 @@
         const onEnded = () => finish();
         media.addEventListener('ended', onEnded, { once: true });
         // 停止刷课时提前结束等待，让调用流程尽快收尾
-        stopTimer = setInterval(() => { if (Session.isStopped()) finish(); }, 500);
+        stopTimer = setInterval(() => { if (shouldAbort()) finish(); }, 500);
         if (timeout > 0) {
           timer = setTimeout(finish, timeout);
         }
@@ -1269,28 +1401,53 @@
       const [current, total] = display.split(' / ').map(text => text?.trim());
       return Boolean(playedDelta >= minPlayedDelta && current && total && current === total);
     },
-    keepAlive(shouldResume = () => true) {
-      let lastMedia = null;
+    keepAlive(shouldResume = () => true, { playRetryDelay = 3000 } = {}) {
+      // 仅记录当前被本保活持有租约的媒体；旧媒体在切换时主动释放，停止时仅释放自己的租约
+      const adopted = new Map();
+      const releaseMedia = media => {
+        const leases = adopted.get(media);
+        if (!leases) return;
+        adopted.delete(media);
+        leases.playback?.stop();
+        leases.releasePause?.();
+        leases.releaseRate?.();
+      };
+      const releaseAll = () => {
+        for (const media of [...adopted.keys()]) releaseMedia(media);
+      };
       const tick = () => {
         if (!shouldResume() || Session.isStopped()) return;
         const media = this.getMedia();
         if (!media) return;
-        if (lastMedia !== media) {
-          lastMedia = media;
-          // 暂停拦截随媒体更换迁移：pause 被替换为空方法，无需“检测到暂停再自动播放”
-          PauseGuard.install(media, () => Session.isStopped() || media.ended || Player.isNearEnd(media) || !shouldResume());
+        const isNewMedia = !adopted.has(media);
+        if (isNewMedia) {
+          // 播放器重建/切换媒体时先归还上一媒体的包装，避免 PauseGuard 与 RateUnlock 记录残留
+          releaseAll();
+          adopted.set(media, { releasePause: null, releaseRate: null, playback: null });
         }
-        // 记录原值，停止刷课时还原
+        const leases = adopted.get(media);
+        // 新接管时安装/接管包装；已接管的包装若被“保存设置/手动还原”卸载，则下一拍自动补装
+        if (isNewMedia || !PauseGuard.installed.has(media)) {
+          leases.releasePause = PauseGuard.install(media, () => Session.isStopped() || media.ended || Player.isNearEnd(media) || !shouldResume());
+        }
+        if (isNewMedia || !RateUnlock.installedMedia.has(media)) {
+          leases.releaseRate = RateUnlock.ensure(media);
+        }
+        // 仅首次接管该媒体时记录原值，停止刷课时统一还原
         PageRestore.snapshotMedia(media);
         media.muted = true;
         media.defaultMuted = true;
         media.volume = 0;
-        // 解锁包装随媒体更换迁移（幂等，重复调用无副作用）
-        RateUnlock.ensure(media);
         // 倍速保活：定时恢复被页面重置的倍速，受“倍速保活”与“直设媒体倍速”双开关控制
         const rateConf = Store.getRateConf();
         if (rateConf.keepAliveEnabled && rateConf.directSetEnabled) {
           media.playbackRate = rateConf.targetRate;
+        }
+        // 新媒体接管后立即起播；播放被拒时由受控重试器退避重试，之后的 tick 只在非退避等待时检查是否又被暂停
+        if (!leases.playback) {
+          leases.playback = Player.startPlayback(media, shouldResume, { retryDelay: playRetryDelay });
+        } else {
+          leases.playback.kick();
         }
       };
       const timer = setInterval(tick, 500);
@@ -1299,9 +1456,9 @@
       tick();
       return () => {
         clearInterval(timer);
-        if (lastMedia) PauseGuard.uninstall(lastMedia);
         document.removeEventListener('visibilitychange', tick);
         window.removeEventListener('focus', tick);
+        releaseAll();
       };
     },
     getActiveLeafTitle() {
@@ -1493,9 +1650,18 @@
 
   // ---- OCR & AI ----
   const Solver = {
+    activeRequests: new Set(),
     // 解析答题模式：OCR 开启走 OCR 识别（原行为），关闭即认为模型支持图片输入，截图直传
     resolveAnswerMode() {
       return Store.getFeatureConf().useOCR ? 'ocr' : 'vision';
+    },
+    abortActiveRequests() {
+      for (const request of [...this.activeRequests]) {
+        try {
+          request.abort?.();
+        } catch (_) { /* 单个请求取消失败不影响其余请求与停止流程 */ }
+      }
+      this.activeRequests.clear();
     },
     // 两条路径共用的截图逻辑：按元素尺寸动态选缩放（最长边不超过 maxSide）。
     // 固定 2 倍渲染整块题目 DOM 会在长题目上产生巨大的 canvas，造成明显卡顿
@@ -1503,7 +1669,8 @@
       panel.log('正在截图...');
       const rect = element.getBoundingClientRect();
       const longest = Math.max(rect.width, rect.height, 1);
-      const scale = Math.min(2, Math.max(1, maxSide / longest));
+      // 长题目需要允许缩小比例（<1），才能真正保证最长边不超过 maxSide
+      const scale = Math.min(2, maxSide / longest);
       return html2canvas(element, {
         useCORS: true,
         logging: false,
@@ -1632,6 +1799,89 @@ ${ocrText}
 3) 输出格式必须包含“正确答案：”前缀，例如 正确答案：A 或 正确答案：ABD 或 正确答案：对/错
 `;
     },
+    // 日志里只保留协议、主机与路径，避免把带查询参数的密钥或认证信息打出来
+    endpointLabel(url) {
+      try {
+        const parsed = new URL(url);
+        return `${parsed.origin}${parsed.pathname}`;
+      } catch (_) {
+        return 'AI 接口';
+      }
+    },
+    // 统一提取 OpenAI/Anthropic 兼容响应中的文本：忽略 thinking 等非答案块，拼接全部文本块
+    extractResponseText(json, apiFormat = 'openai') {
+      const readContent = content => {
+        if (typeof content === 'string') return content.trim();
+        if (!Array.isArray(content)) return '';
+        return content.map(part => {
+          if (typeof part === 'string') return part;
+          if (!part || typeof part !== 'object') return '';
+          const type = part.type;
+          if (typeof part.text === 'string' && (!type || type === 'text' || type === 'output_text')) return part.text;
+          return '';
+        }).filter(text => text && text.trim()).join('\n').trim();
+      };
+      if (!json || typeof json !== 'object') return '';
+      const messageContent = json.choices?.[0]?.message?.content;
+      // 优先按配置的格式解析；部分中转接口会用另一种结构返回，因此保留回退
+      return apiFormat === 'anthropic'
+        ? (readContent(json.content) || readContent(messageContent))
+        : (readContent(messageContent) || readContent(json.content));
+    },
+    // 所有 AI 请求走同一入口：统一超时、状态码、错误信息与取消句柄；绝不把请求头/题目/响应正文打到控制台
+    requestAI({ url, headers, body, apiFormat }) {
+      return new Promise((resolve, reject) => {
+        if (typeof GM_xmlhttpRequest !== 'function') {
+          reject('当前环境缺少 GM_xmlhttpRequest，请检查脚本管理器');
+          return;
+        }
+        let settled = false;
+        let handle = null;
+        const settle = (callback, value) => {
+          if (settled) return;
+          settled = true;
+          if (handle) this.activeRequests.delete(handle);
+          callback(value);
+        };
+        try {
+          handle = GM_xmlhttpRequest({
+            method: 'POST',
+            url,
+            headers,
+            data: JSON.stringify(body),
+            timeout: 120000, // 120秒，思考模型需要更长响应时间
+            onload: res => {
+              const status = Number(res.status);
+              if (!(status >= 200 && status < 300)) {
+                const err = `请求失败: HTTP ${res.status}`;
+                panel.log(err);
+                settle(reject, err);
+                return;
+              }
+              let json;
+              try {
+                json = JSON.parse(res.responseText);
+              } catch (_) {
+                settle(reject, 'JSON 解析失败');
+                return;
+              }
+              const answerText = this.extractResponseText(json, apiFormat);
+              if (!answerText) {
+                settle(reject, 'AI 响应中没有可用的文本内容');
+                return;
+              }
+              settle(resolve, answerText);
+            },
+            onerror: () => settle(reject, '网络错误'),
+            ontimeout: () => settle(reject, '请求超时'),
+            onabort: () => settle(reject, '请求已取消')
+          });
+          if (handle && typeof handle === 'object' && !settled) this.activeRequests.add(handle);
+        } catch (err) {
+          settle(reject, err?.message || '请求发送失败');
+        }
+      });
+    },
     async askAI(question, optionCount = 0) {
       const saved = Store.getAIConf();
       const API_URL = saved.url;
@@ -1639,156 +1889,131 @@ ${ocrText}
       const MODEL_NAME = saved.model;
       const API_FORMAT = saved.apiFormat || 'openai';
       const AUTH_METHOD = saved.authMethod || 'bearer';
+      if (!API_KEY || API_KEY.includes('sk-xxxx')) {
+        const msg = '⚠️ 请在 [AI配置] 中填写有效的 API Key';
+        panel.log(msg);
+        throw msg;
+      }
+      if (!API_URL) throw '请在 [AI配置] 中填写 API URL';
+      if (!MODEL_NAME) throw '请在 [AI配置] 中填写 Model Name';
       // question 为对象时走截图直传（多模态），为字符串时走 OCR 文本，两条路径并列
       const isImage = !!question && typeof question === 'object';
-      return new Promise((resolve, reject) => {
-        if (!API_KEY || API_KEY.includes('sk-xxxx')) {
-          const msg = '⚠️ 请在 [AI配置] 中填写有效的 API Key';
-          panel.log(msg);
-          reject(msg);
-          return;
-        }
-        const prompt = isImage ? this.buildVisionPrompt(optionCount) : this.buildTextPrompt(question, optionCount);
-        const systemPrompt = isImage
-          ? "你是一个只输出答案的助手。请根据题目截图作答，判断题输出'对'或'错'，选择题输出字母。"
-          : "你是一个只输出答案的助手。判断题输出'对'或'错'，选择题输出字母。";
-        // 图片路径用多模态 content 数组承载截图，文本路径保持纯文本
-        const userContent = isImage
-          ? [
-            { type: 'text', text: prompt },
-            API_FORMAT === 'anthropic'
-              ? { type: 'image', source: { type: 'base64', media_type: question.mediaType, data: question.base64 } }
-              : { type: 'image_url', image_url: { url: question.dataUrl } }
+      const prompt = isImage ? this.buildVisionPrompt(optionCount) : this.buildTextPrompt(question, optionCount);
+      const systemPrompt = isImage
+        ? "你是一个只输出答案的助手。请根据题目截图作答，判断题输出'对'或'错'，选择题输出字母。"
+        : "你是一个只输出答案的助手。判断题输出'对'或'错'，选择题输出字母。";
+      const isAnthropic = API_FORMAT === 'anthropic';
+      // 图片路径用多模态 content 数组承载截图，文本路径保持纯文本
+      const userContent = isImage
+        ? [
+          { type: 'text', text: prompt },
+          isAnthropic
+            ? { type: 'image', source: { type: 'base64', media_type: question.mediaType, data: question.base64 } }
+            : { type: 'image_url', image_url: { url: question.dataUrl } }
+        ]
+        : prompt;
+      const authHeader = AUTH_METHOD === 'x-api-key'
+        ? { 'x-api-key': API_KEY }
+        : { 'Authorization': `Bearer ${API_KEY}` };
+      const headers = {
+        'Content-Type': 'application/json',
+        ...authHeader
+      };
+      // 只有原生 Anthropic API 才需要 anthropic-version，代理通常不需要
+      if (isAnthropic && API_URL.includes('api.anthropic.com')) {
+        headers['anthropic-version'] = '2023-06-01';
+      }
+      const body = isAnthropic
+        ? {
+          model: MODEL_NAME,
+          max_tokens: 1024,
+          system: systemPrompt,
+          messages: [
+            { role: 'user', content: userContent }
           ]
-          : prompt;
-
-        // 构建认证 header
-        const authHeader = AUTH_METHOD === 'x-api-key'
-          ? { 'x-api-key': API_KEY }
-          : { 'Authorization': `Bearer ${API_KEY}` };
-
-        if (API_FORMAT === 'anthropic') {
-          // Anthropic API 格式
-          const headers = {
-            'Content-Type': 'application/json',
-            ...authHeader
-          };
-          // 只有原生 Anthropic API 才需要 anthropic-version，代理通常不需要
-          if (API_URL.includes('api.anthropic.com')) {
-            headers['anthropic-version'] = '2023-06-01';
-          }
-          const requestBody = {
-            model: MODEL_NAME,
-            max_tokens: 1024,
-            system: systemPrompt,
-            messages: [
-              { role: 'user', content: userContent }
-            ]
-          };
-          // 调试日志
-          console.log('[AI请求] URL:', API_URL);
-          console.log('[AI请求] Headers:', headers);
-          console.log('[AI请求] Body:', requestBody);
-          panel.log(`请求 ${API_URL}...`);
-          GM_xmlhttpRequest({
-            method: 'POST',
-            url: API_URL,
-            headers,
-            data: JSON.stringify(requestBody),
-            timeout: 120000, // 120秒，思考模型需要更长响应时间
-            onload: res => {
-              console.log('[AI响应] Status:', res.status);
-              console.log('[AI响应] Response:', res.responseText);
-              if (res.status === 200) {
-                try {
-                  const json = JSON.parse(res.responseText);
-                  // Anthropic 返回格式: content[0].text
-                  const answerText = json.content?.[0]?.text || json.choices?.[0]?.message?.content;
-                  resolve(answerText);
-                } catch (e) {
-                  reject('JSON 解析失败');
-                }
-              } else {
-                const err = `请求失败: HTTP ${res.status} - ${res.responseText}`;
-                panel.log(err);
-                reject(err);
-              }
-            },
-            onerror: () => reject('网络错误'),
-            ontimeout: () => reject('请求超时')
-          });
-        } else {
-          // OpenAI API 格式（默认）
-          GM_xmlhttpRequest({
-            method: 'POST',
-            url: API_URL,
-            headers: {
-              'Content-Type': 'application/json',
-              ...authHeader
-            },
-            data: JSON.stringify({
-              model: MODEL_NAME,
-              messages: [
-                { role: 'system', content: systemPrompt },
-                { role: 'user', content: userContent }
-              ],
-              temperature: 0.1
-            }),
-            timeout: 120000, // 120秒，思考模型需要更长响应时间
-            onload: res => {
-              if (res.status === 200) {
-                try {
-                  const json = JSON.parse(res.responseText);
-                  const answerText = json.choices[0].message.content;
-                  resolve(answerText);
-                } catch (e) {
-                  reject('JSON 解析失败');
-                }
-              } else {
-                const err = `请求失败: HTTP ${res.status}`;
-                panel.log(err);
-                reject(err);
-              }
-            },
-            onerror: () => reject('网络错误'),
-            ontimeout: () => reject('请求超时')
-          });
         }
-      });
+        : {
+          model: MODEL_NAME,
+          messages: [
+            { role: 'system', content: systemPrompt },
+            { role: 'user', content: userContent }
+          ],
+          temperature: 0.1
+        };
+      panel.log(`请求 ${this.endpointLabel(API_URL)}（${isAnthropic ? 'Anthropic' : 'OpenAI'}）...`);
+      return this.requestAI({ url: API_URL, headers, body, apiFormat: isAnthropic ? 'anthropic' : 'openai' });
     },
-    // 返回 { selected, submitted, fingerprint }：
-    // selected 是否点选了选项，submitted 是否点到可用的提交按钮，
+    // 从模型回答中提取最后一个明确给出的答案；兼容 Markdown 加粗/代码标记及“为/是/选/：”等常见写法
+    parseAnswer(aiResponse) {
+      // 去掉 Markdown 修饰符，避免 **A** 或代码标记影响字母提取；保留换行，防止跨行误拼选项
+      const text = String(aiResponse || '').replace(/[*_\x60~]/g, '');
+      // 选项值只允许连续的大写选项串，或由空白/逗号分隔的单字母 token，避免吞入后面的英文解释
+      const choice = '(?:[A-Z]{1,26}(?![a-z])(?:[ \\t\\u3000,，、]+(?:[A-Z](?![A-Za-z])|[a-z](?![A-Za-z])))*|[a-z]{2,26}(?![A-Za-z])|[a-z](?![A-Za-z])(?:[ \\t\\u3000,，、]+[A-Za-z](?![A-Za-z]))*)';
+      // “正确/错误/对/错”只有位于完整词边界时才是判断题答案，防止把“正确选项是B”误读成 A
+      const judge = '(?:正确|错误|对|错)(?=$|[\\s。.,，;；:：!！?？、）\\)\\]】])';
+      // 允许“答案：选A”“答案是：选B”“正确选项是B”等连接词出现在冒号前后
+      const connectors = '(?:(?:应该?选|应该?是|正确选项(?:是|为)?|选项(?:是|为)?|选择|应选|应为|应是|为|是|选)\\s*[:：]?\\s*)*';
+      const label = '(?:(?:正确|最终|参考|标准)?答案|正确选项)';
+      const pattern = new RegExp(label + '\\s*[:：]?\\s*' + connectors + '(' + choice + '|' + judge + ')', 'g');
+      let match;
+      let accepted = null;
+      while ((match = pattern.exec(text)) !== null) {
+        // 跳过“错误答案/不正确答案/不对的答案”等否定语境，避免把干扰项当成最终答案
+        const prefix = text.slice(Math.max(0, match.index - 8), match.index).replace(/[\s*_~#>]+$/g, '');
+        if (/(?:不正确|不对|错误|错|不)(?:的)?$/u.test(prefix)) continue;
+        accepted = match;
+      }
+      if (!accepted) return null;
+      const raw = accepted[1].replace(/[ \t\u3000,，、]/g, '').trim();
+      if (!raw) return null;
+      if (raw === '对' || raw === '正确') return { raw, indices: [0], judge: true };
+      if (raw === '错' || raw === '错误') return { raw, indices: [1], judge: true };
+      if (!/^[A-Za-z]+$/.test(raw)) return null;
+      const indices = [...new Set(raw.toUpperCase().split(''))].map(char => char.charCodeAt(0) - 65);
+      if (!indices.length || indices.some(index => index < 0 || index > 25)) return null;
+      return { raw, indices, judge: false };
+    },
+    // 校验答案是否适用于当前题型；单选题模型返回多个字母时直接拒绝，避免只留下最后点选的那一项
+    validateAnswer(parsed, optionCount, isMultiChoice = false) {
+      if (!parsed || !Array.isArray(parsed.indices) || !parsed.indices.length) {
+        return { ok: false, reason: 'unparseable', message: '未提取到有效选项，请人工检查' };
+      }
+      const outOfRange = parsed.indices.some(index => index < 0 || index >= optionCount);
+      if (outOfRange) {
+        return { ok: false, reason: 'out-of-range', message: '答案 ' + parsed.raw + ' 超出题目选项范围（共 ' + optionCount + ' 个选项），已停止提交' };
+      }
+      if (!isMultiChoice && parsed.indices.length > 1) {
+        return { ok: false, reason: 'multiple-for-single', message: '单选题返回了多个答案（' + parsed.raw + '），已停止提交，请人工检查' };
+      }
+      return { ok: true, indices: parsed.indices, message: '' };
+    },
+    // 返回 { selected, submitted, fingerprint, reason? }：
+    // selected 表示已按目标答案勾选且通过最终状态核验，submitted 表示已点到可用的提交按钮，
     // fingerprint 为“选完选项、点击提交之前”的题目指纹，供调用方判断页面是否自动切题
-    async autoSelectAndSubmit(aiResponse, itemBodyElement, options = null) {
-      const responseText = String(aiResponse || '');
-      // 兼容“正确答案：A”“正确答案是 A”“答案：A、B”等常见写法
-      const match = responseText.match(/(?:正确|参考)?答案(?:[：:]|为|是)?\s*([A-Fa-f]+(?:[\s,，、]*[A-Fa-f]+)*|[对错]|正确|错误)/);
-      if (!match) {
+    async autoSelectAndSubmit(aiResponse, itemBodyElement, options = null, isActive = () => !Session.isStopped()) {
+      const stoppedResult = selected => ({ selected, submitted: false, fingerprint: '', stopped: true });
+      if (!isActive()) return stoppedResult(false);
+      const parsed = this.parseAnswer(String(aiResponse || ''));
+      if (!parsed) {
         panel.log('⚠️ 未提取到有效选项，请人工检查');
-        return { selected: false, submitted: false, fingerprint: '' };
+        return { selected: false, submitted: false, fingerprint: '', reason: 'unparseable' };
       }
-      let answerRaw = match[1].replace(/[\s,，、]/g, '').trim();
-      const map = { 'A': 0, 'B': 1, 'C': 2, 'D': 3, 'E': 4, 'F': 5 };
-      let targetIndices = [];
-      if (answerRaw === '对' || answerRaw === '正确') {
-        targetIndices = [0];
-      } else if (answerRaw === '错' || answerRaw === '错误') {
-        targetIndices = [1];
-      } else {
-        for (const char of answerRaw.toUpperCase()) {
-          if (map[char] !== undefined) targetIndices.push(map[char]);
-        }
-      }
-      if (!targetIndices.length) {
-        return { selected: false, submitted: false, fingerprint: '' };
-      }
-      panel.log(`✅ AI 建议选：${answerRaw}`);
-
       const optionEls = options?.length ? options : AiWorkspace.getExerciseOptions(itemBodyElement);
       if (!optionEls.length) {
         panel.log('⚠️ 未找到选项容器');
-        return { selected: false, submitted: false, fingerprint: '' };
+        return { selected: false, submitted: false, fingerprint: '', reason: 'no-options' };
       }
+      const checkboxSelector = 'input[type="checkbox"], label.el-checkbox, .el-checkbox, [role="checkbox"]';
+      const isMultiChoice = optionEls.some(option => option.matches?.(checkboxSelector) || option.querySelector(checkboxSelector));
+      const validation = this.validateAnswer(parsed, optionEls.length, isMultiChoice);
+      if (!validation.ok) {
+        panel.log('⚠️ ' + validation.message);
+        return { selected: false, submitted: false, fingerprint: '', reason: validation.reason };
+      }
+      const targetIndices = validation.indices;
+      const targetSet = new Set(targetIndices);
+      panel.log('✅ AI 建议选：' + parsed.raw);
+
       // 选项最终状态：先清理多选里残留的草稿选项，再逐个确保目标项被勾选。
       // 站点会恢复草稿勾选态但不写答案，此时点击已勾选项不触发 change，需要补发 change 事件
       const ownerDoc = itemBodyElement.ownerDocument || document;
@@ -1804,33 +2029,53 @@ ${ocrText}
       const inputOf = option => option.querySelector('input[type="radio"], input[type="checkbox"]');
       const isCheckedOption = option => {
         const input = inputOf(option);
-        if (input) return input.checked;
-        const label = option.querySelector('label.el-radio, label.el-checkbox');
-        if (label) return /is-checked/.test(label.className || '');
-        return /is-checked/.test(option.className || '');
+        if (input) return Boolean(input.checked);
+        const label = option.querySelector('label.el-radio, label.el-checkbox, .el-radio, .el-checkbox, [role="radio"], [role="checkbox"]');
+        if (label) {
+          return /is-checked/.test(label.className || '') || label.getAttribute?.('aria-checked') === 'true';
+        }
+        if (/is-checked/.test(option.className || '') || option.getAttribute?.('aria-checked') === 'true') return true;
+        return Boolean(option.querySelector?.('.is-checked, [aria-checked="true"]'));
       };
+      let selectedAny = false;
       const applyOption = async (option, checked) => {
-        await Utils.humanClick(clickableOf(option));
+        if (!isActive()) return false;
+        const clicked = await Utils.humanClick(clickableOf(option), () => !isActive());
+        if (!clicked || !isActive()) return false;
         await Utils.sleep(180 + Math.random() * 160);
+        if (!isActive()) return false;
         const input = inputOf(option);
-        if (!input) return;
-        if (input.checked !== checked) input.checked = checked;
-        input.dispatchEvent(new ViewEvent('change', { bubbles: true }));
+        if (input) {
+          if (input.checked !== checked) input.checked = checked;
+          input.dispatchEvent(new ViewEvent('change', { bubbles: true }));
+        }
         await Utils.sleep(80 + Math.random() * 80);
+        return isActive();
       };
       // 作答前停顿，避免“截图→点选项→提交”连成一条直线
       await Utils.sleep(250 + Math.random() * 350);
-      const isMultiChoice = optionEls.some(option => option.querySelector('input[type="checkbox"], label.el-checkbox'));
+      if (!isActive()) return stoppedResult(selectedAny);
       if (isMultiChoice) {
         for (let i = 0; i < optionEls.length; i++) {
-          if (!targetIndices.includes(i) && isCheckedOption(optionEls[i])) {
-            await applyOption(optionEls[i], false);
+          if (!targetSet.has(i) && isCheckedOption(optionEls[i])) {
+            if (!await applyOption(optionEls[i], false)) return stoppedResult(selectedAny);
+            selectedAny = true;
           }
         }
       }
       for (const idx of targetIndices) {
-        const option = optionEls[idx];
-        if (option) await applyOption(option, true);
+        if (!await applyOption(optionEls[idx], true)) return stoppedResult(selectedAny);
+        selectedAny = true;
+      }
+      // 以页面最终勾选态为准：目标项全部选中且非目标项全部未选中，才允许继续提交
+      const selectionMatches = () => optionEls.every((option, index) => isCheckedOption(option) === targetSet.has(index));
+      if (!selectionMatches()) {
+        await Utils.sleep(200);
+        if (!isActive()) return stoppedResult(selectedAny);
+      }
+      if (!selectionMatches()) {
+        panel.log('⚠️ 选项勾选状态与目标答案不一致，已取消提交，请人工检查');
+        return { selected: false, submitted: false, fingerprint: '', reason: 'selection-mismatch' };
       }
       const isDisabled = btn => btn.disabled || /is-disabled|is-loading/.test(btn.className || '');
       const submitBtn = (() => {
@@ -1851,13 +2096,15 @@ ${ocrText}
       })();
       // 提交前再停顿，和选项点击错开；停顿后再取指纹，把勾选后的异步文案变化一并算入基准
       await Utils.sleep(400 + Math.random() * 400);
+      if (!isActive()) return stoppedResult(selectedAny);
       const fingerprint = AiWorkspace.getExerciseFingerprint();
       if (!submitBtn) {
         panel.log('⚠️ 未找到可用的提交按钮，请手动提交');
-        return { selected: true, submitted: false, fingerprint };
+        return { selected: true, submitted: false, fingerprint, reason: 'submit-unavailable' };
       }
       panel.log('正在提交...');
-      await Utils.humanClick(submitBtn);
+      const submitted = await Utils.humanClick(submitBtn, () => !isActive());
+      if (!submitted || !isActive()) return stoppedResult(selectedAny);
       return { selected: true, submitted: true, fingerprint };
     }
   };
@@ -1881,6 +2128,11 @@ ${ocrText}
       this.outside = current.outside;
       this.inside = current.inside;
       this.shouldStop = false;
+      this.sessionToken = Session.current();
+    }
+
+    isActive() {
+      return Session.isActive(this.sessionToken);
     }
 
     updateProgress(outside, inside = 0) {
@@ -1939,7 +2191,7 @@ ${ocrText}
           await Utils.sleep(1000);
         }
       }
-      while (!Session.isStopped()) {
+      while (this.isActive()) {
         await this.autoSlide();
         const list = document.querySelector('.logs-list')?.childNodes;
         if (!list || !list.length) {
@@ -2003,7 +2255,7 @@ ${ocrText}
           panel.log('非视频/批量/课件/考试，已跳过');
           this.updateProgress(this.outside + 1, 0);
         }
-        if (this.shouldStop || Session.isStopped()) return;
+        if (this.shouldStop || !this.isActive()) return;
       }
     }
 
@@ -2027,13 +2279,13 @@ ${ocrText}
       if (isDeadline) panel.log(`${title} 已过截止，进度不再增加，将直接跳过`);
       Player.applySpeed();
       Player.mute();
-      const stopObserve = Player.blockPause(document.querySelector('video'));
+      const stopObserve = Player.blockPause(document.querySelector('video'), () => this.isActive());
       await Utils.poll(() => {
         Utils.dismissPopups();
         return isDeadline || Utils.isProgressDone(progressNode?.innerHTML);
-      }, { interval: 5000, timeout: await Utils.getDDL() });
+      }, { interval: 5000, timeout: await Utils.getDDL(), shouldStop: () => !this.isActive() });
       stopObserve();
-      if (Session.isStopped()) return;
+      if (!this.isActive()) return;
       this.updateProgress(this.outside + 1, 0);
       if (haltIfNoAutoSwitch('当前视频播放完成')) {
         this.shouldStop = true;
@@ -2088,7 +2340,7 @@ ${ocrText}
           idx++;
           this.updateProgress(this.outside, idx);
         }
-        if (this.shouldStop || Session.isStopped()) return;
+        if (this.shouldStop || !this.isActive()) return;
       }
       this.updateProgress(this.outside + 1, 0);
       await Utils.sleep(1000);
@@ -2106,15 +2358,15 @@ ${ocrText}
       } else {
         Player.applySpeed();
         Player.mute();
-        stopPause = Player.blockPause(document.querySelector('video'));
+        stopPause = Player.blockPause(document.querySelector('video'), () => this.isActive());
       }
       const progressNode = document.querySelector('.progress-wrap')?.querySelector('.text');
       await Utils.poll(() => {
         Utils.dismissPopups();
         return Utils.isProgressDone(progressNode?.innerHTML);
-      }, { interval: 3000, timeout: await Utils.getDDL() });
+      }, { interval: 3000, timeout: await Utils.getDDL(), shouldStop: () => !this.isActive() });
       stopPause();
-      if (Session.isStopped()) return idx;
+      if (!this.isActive()) return idx;
       panel.log(`${title} 播放完成`);
       idx++;
       this.updateProgress(this.outside, idx);
@@ -2199,6 +2451,13 @@ ${ocrText}
       return idx;
     }
 
+    haltHomework(reason) {
+      panel.log('⚠️ ' + reason + '，已停止自动作答，避免跳过未答题目；请人工检查后重新开始');
+      this.shouldStop = true;
+      Store.clearPendingAutoStart();
+      panel.resetStartButton('开始刷课');
+    }
+
     async handleHomework(item, idx) {
       const featureFlags = Store.getFeatureConf();
       if (!featureFlags.autoAI) {
@@ -2214,18 +2473,20 @@ ${ocrText}
       let i = 0;
       const maxRetry = 3; // 最大重试次数
       while (true) {
+        if (!this.isActive()) return idx;
         const items = document.querySelectorAll('.subject-item.J_order');
         if (i >= items.length) {
-          panel.log(`所有题目处理完毕，共 ${items.length} 题，准备交卷`);
+          panel.log('所有题目处理完毕，共 ' + items.length + ' 题，准备交卷');
           break;
         }
         const listItem = items[i];
         listItem.scrollIntoView({ behavior: 'smooth', block: 'center' });
         listItem.click();
         await Utils.sleep(1800);
+        if (!this.isActive()) return idx;
         const disabled = document.querySelectorAll('.el-button.el-button--info.is-disabled.is-plain');
         if (disabled.length > 0) {
-          panel.log(`第 ${i + 1} 题已完成，跳过...`);
+          panel.log('第 ' + (i + 1) + ' 题已完成，跳过...');
           i++;
           continue;
         }
@@ -2236,34 +2497,49 @@ ${ocrText}
           targetEl?.querySelector('ul.list');
         if (listContainer) optionCount = listContainer.querySelectorAll('li').length;
         const questionInput = await Solver.prepareQuestion(targetEl, mode);
-        if (questionInput) {
-          let retryCount = 0;
-          let success = false;
-          while (retryCount < maxRetry && !success) {
-            try {
-              if (retryCount > 0) {
-                panel.log(`🔄 第 ${i + 1} 题重试 ${retryCount}/${maxRetry}...`);
-              }
-              panel.log('🤖 请求 AI 获取答案...');
-              const aiText = await Solver.askAI(questionInput, optionCount);
-              const result = await Solver.autoSelectAndSubmit(aiText, targetEl);
-              if (!result.selected) throw new Error('未提取到有效答案');
-              success = true;
-            } catch (err) {
-              retryCount++;
-              panel.log(`AI 答题失败：${err}`);
-              if (retryCount < maxRetry) {
-                panel.log(`等待 5 秒后重试...`);
-                await Utils.sleep(5000);
-              } else {
-                panel.log(`⚠️ 第 ${i + 1} 题重试 ${maxRetry} 次后仍失败，跳过`);
-              }
+        if (!this.isActive()) return idx;
+        if (!questionInput) {
+          this.haltHomework('第 ' + (i + 1) + ' 题未能识别题目内容');
+          return idx;
+        }
+        let success = false;
+        for (let retryCount = 0; retryCount < maxRetry && !success; retryCount++) {
+          if (!this.isActive()) return idx;
+          try {
+            if (retryCount > 0) {
+              panel.log('🔄 第 ' + (i + 1) + ' 题重试 ' + retryCount + '/' + (maxRetry - 1) + '...');
+            }
+            panel.log('🤖 请求 AI 获取答案...');
+            const aiText = await Solver.askAI(questionInput, optionCount);
+            if (!this.isActive()) return idx;
+            const result = await Solver.autoSelectAndSubmit(aiText, targetEl, null, () => this.isActive());
+            if (!this.isActive() || result.stopped) return idx;
+            if (!result.selected) {
+              throw new Error(result.reason === 'unparseable' ? '未提取到有效答案' : '答案未能通过校验');
+            }
+            if (!result.submitted) {
+              this.haltHomework('第 ' + (i + 1) + ' 题未找到可用的提交按钮');
+              return idx;
+            }
+            success = true;
+          } catch (err) {
+            if (!this.isActive()) return idx;
+            panel.log('AI 答题失败：' + (err?.message || err));
+            if (retryCount < maxRetry - 1) {
+              panel.log('等待 5 秒后重试...');
+              await Utils.sleep(5000);
+              if (!this.isActive()) return idx;
+            } else {
+              this.haltHomework('第 ' + (i + 1) + ' 题重试 ' + maxRetry + ' 次后仍未成功提交');
+              return idx;
             }
           }
         }
         await Utils.sleep(1500);
+        if (!this.isActive()) return idx;
         i++;
       }
+      if (!this.isActive()) return idx;
       idx++;
       this.updateProgress(this.outside, idx);
       if (haltIfNoAutoSwitch('当前作业处理完成')) {
@@ -2289,13 +2565,13 @@ ${ocrText}
       const audio = iframe.contentDocument.querySelector('audio');
       if (video) {
         Player.applySpeed(video, true);
-        await Player.waitForEnd(video);
+        await Player.waitForEnd(video, 0, () => this.isActive());
       }
-      if (!Session.isStopped() && audio) {
+      if (this.isActive() && audio) {
         Player.applySpeed(audio, true);
-        await Player.waitForEnd(audio);
+        await Player.waitForEnd(audio, 0, () => this.isActive());
       }
-      if (Session.isStopped()) return;
+      if (!this.isActive()) return;
       this.updateProgress(this.outside + 1, 0);
       if (haltIfNoAutoSwitch('当前课堂内容播放完成')) {
         this.shouldStop = true;
@@ -2313,7 +2589,7 @@ ${ocrText}
       let stopObserve = () => { };
       let reopenAttempts = 0;
       try {
-        while (Date.now() - start < deadline && !Session.isStopped()) {
+        while (Date.now() - start < deadline && this.isActive()) {
           Utils.dismissPopups();
           const video = document.querySelector('video');
           const display = document.querySelector('.xt_video_player_current_time_display');
@@ -2345,7 +2621,7 @@ ${ocrText}
             Player.applySpeed();
             Player.mute();
             boundVideo = video;
-            stopObserve = Player.blockPause(video);
+            stopObserve = Player.blockPause(video, () => this.isActive());
           }
           const times = display.innerText || '';
           const [nowTime, totalTime] = times.split(' / ');
@@ -2382,7 +2658,7 @@ ${ocrText}
         const slides = document.querySelector('.swiper-wrapper')?.children || [];
         panel.log(`开始播放 PPT：${className}`);
         for (let i = 0; i < slides.length; i++) {
-          if (Session.isStopped()) return;
+          if (!this.isActive()) return;
           slides[i].click();
           panel.log(`${className}：第 ${i + 1} 张`);
           await Utils.sleep(Config.pptInterval);
@@ -2392,7 +2668,7 @@ ${ocrText}
         if (videoBoxes?.length) {
           panel.log('PPT 中有视频，继续播放');
           for (let i = 0; i < videoBoxes.length; i++) {
-            if (Session.isStopped()) return;
+            if (!this.isActive()) return;
             if (videoBoxes[i].innerText === '已完成') {
               panel.log(`第 ${i + 1} 个视频已完成，跳过`);
               continue;
@@ -2412,7 +2688,7 @@ ${ocrText}
           panel.log(`${className} 视频播放完毕`);
         }
       }
-      if (Session.isStopped()) return;
+      if (!this.isActive()) return;
       this.updateProgress(this.outside + 1, 0);
       if (haltIfNoAutoSwitch('当前课件播放完成')) {
         this.shouldStop = true;
@@ -2440,12 +2716,22 @@ ${ocrText}
 
   // ---- pro/lms 新版（主要逻辑） ----
   class ProNewRunner {
+    constructor() {
+      this.sessionToken = Session.current();
+    }
+
+    isActive() {
+      return Session.isActive(this.sessionToken);
+    }
+
     async run() {
+      if (!this.isActive()) return;
       preventScreenCheck();
       let classCount = Store.getProClassCount();
-      while (!Session.isStopped()) {
+      while (this.isActive()) {
         panel.log(`准备播放第 ${classCount} 集...`);
         await Utils.sleep(2000);
+        if (!this.isActive()) return;
         const className = document.querySelector('.header-bar')?.firstElementChild?.innerText || '';
         const classType = document.querySelector('.header-bar')?.firstElementChild?.firstElementChild?.getAttribute('class') || '';
         const classStatus = document.querySelector('#app > div.app_index-wrapper > div.wrap > div.viewContainer.heightAbsolutely > div > div > div > div > section.title')?.lastElementChild?.innerText || '';
@@ -2462,6 +2748,11 @@ ${ocrText}
           let videoTimer;
           try {
             statusTimer = setInterval(() => {
+              if (!this.isActive()) {
+                clearInterval(statusTimer);
+                statusTimer = null;
+                return;
+              }
               const status = document.querySelector('#app > div.app_index-wrapper > div.wrap > div.viewContainer.heightAbsolutely > div > div > div > div > section.title')?.lastElementChild?.innerText || '';
               if (status.includes('100%') || status.includes('99%') || status.includes('98%') || status.includes('已完成')) {
                 panel.log(`${className} 播放完毕`);
@@ -2472,11 +2763,15 @@ ${ocrText}
 
             const videoWaitStart = Date.now();
             videoTimer = setInterval(() => {
-              if (Session.isStopped()) return;
+              if (!this.isActive()) {
+                clearInterval(videoTimer);
+                videoTimer = null;
+                return;
+              }
               const video = document.querySelector('video');
               if (video) {
                 setTimeout(() => {
-                  if (Session.isStopped()) return;
+                  if (!this.isActive()) return;
                   Player.applySpeed();
                   Player.mute();
                   Player.blockPause(video); // 不接管清理：暂停拦截随页面持续生效，跨集数不中断
@@ -2489,10 +2784,11 @@ ${ocrText}
             }, 5000);
 
             await Utils.sleep(8000);
+            if (!this.isActive()) return;
             await Utils.poll(() => {
               const status = document.querySelector('#app > div.app_index-wrapper > div.wrap > div.viewContainer.heightAbsolutely > div > div > div > div > section.title')?.lastElementChild?.innerText || '';
               return status.includes('100%') || status.includes('99%') || status.includes('98%') || status.includes('已完成');
-            }, { interval: 1000, timeout: await Utils.getDDL() });
+            }, { interval: 1000, timeout: await Utils.getDDL(), shouldStop: () => !this.isActive() });
           } finally {
             if (statusTimer) clearInterval(statusTimer);
             if (videoTimer) clearInterval(videoTimer);
@@ -2510,7 +2806,7 @@ ${ocrText}
           panel.log(`已看过：${className}`);
           await Utils.sleep(2000);
         }
-        if (Session.isStopped()) return;
+        if (!this.isActive()) return;
         panel.log(`第 ${classCount} 集播放完毕`);
         classCount++;
         Store.setProClassCount(classCount);
@@ -2535,6 +2831,14 @@ ${ocrText}
 
   // ---- ai-workspace 新版学习空间 ----
   class AiWorkspaceRunner {
+    constructor() {
+      this.sessionToken = Session.current();
+      this.shouldStop = false;
+    }
+
+    isActive() {
+      return Session.isActive(this.sessionToken);
+    }
 
     // 获取要跳转回去的目标地址
     getReturnUrl() {
@@ -2547,7 +2851,7 @@ ${ocrText}
     }
 
     async autoSelect() {
-      if (Session.isStopped()) return;
+      if (!this.isActive()) return;
       // 进入ai - workspace的方式有两种：可以处理两种不同的逻辑，增加兼容性
       const returnUrl = this.getReturnUrl()
       // 1. 从传统的 v2 - pro / lms 的目录新开标签页进入（开始刷课）的
@@ -2565,6 +2869,7 @@ ${ocrText}
     async returnToSource(returnUrl) {
       panel.log('媒体播放完成，返回课程目录页继续匹配');
       await Utils.sleep(1200);
+      if (!this.isActive()) return false;
       // 取回打开本页的课程目录窗口（跨域 opener 不可用）
       let sourceWindow = null;
       try {
@@ -2593,8 +2898,8 @@ ${ocrText}
     async handleMedia(route) {
       const title = AiWorkspace.getActiveLeafTitle() || `${route.type} ${route.leafId}`;
       panel.log(`开始播放：${title}`);
-      const ready = await Utils.poll(() => Boolean(AiWorkspace.getMedia()), { interval: 500, timeout: 20000 });
-      if (Session.isStopped()) return false;
+      const ready = await Utils.poll(() => Boolean(AiWorkspace.getMedia()), { interval: 500, timeout: 20000, shouldStop: () => !this.isActive() });
+      if (!this.isActive()) return false;
       let media = AiWorkspace.getMedia();
       if (!ready || !media) {
         panel.log('未找到视频/音频元素，停止当前轮次');
@@ -2602,14 +2907,15 @@ ${ocrText}
       }
 
       const playbackState = { completed: false };
-      const shouldResume = () => !playbackState.completed;
+      const shouldResume = () => !playbackState.completed && this.isActive();
       let stopObserve = () => { };
       if (media.tagName.toLowerCase() === 'video') {
         Player.applySpeed(media);
         Player.mute();
-        stopObserve = Player.blockPause(media, shouldResume);
+        // 视频与音频统一由 keepAlive 的受控起播器负责 play()，暂停拦截只负责吞掉页面的 pause 调用
+        stopObserve = Player.blockPause(media, shouldResume, { autoPlay: false });
       } else {
-        Player.applySpeed(media, true);
+        Player.applySpeed(media);
       }
       const stopKeepAlive = AiWorkspace.keepAlive(shouldResume);
       const rateConf = Store.getRateConf();
@@ -2618,13 +2924,17 @@ ${ocrText}
         let startTime = Number(media.currentTime || 0);
         const started = await Utils.poll(() => {
           const currentMedia = AiWorkspace.getMedia();
-          if (currentMedia) media = currentMedia;
+          // 起播确认期间若播放器重建了媒体，需以新媒体为起点重新判断，避免拿旧 startTime 永久比较失败
+          if (currentMedia && currentMedia !== media) {
+            media = currentMedia;
+            startTime = Number(media.currentTime || 0);
+          }
           if (!media) return false;
           const currentTime = Number(media.currentTime || 0);
           return currentTime > startTime + 0.5 || (!media.paused && media.readyState >= 2 && currentTime > startTime + 0.2);
-        }, { interval: 500, timeout: 15000 });
+        }, { interval: 500, timeout: 15000, shouldStop: () => !this.isActive() });
         if (!started) {
-          if (!Session.isStopped()) panel.log('未确认到视频实际开始播放，停止当前轮次');
+          if (this.isActive()) panel.log('未确认到视频实际开始播放，停止当前轮次');
           return false;
         }
         startTime = Number(media.currentTime || 0);
@@ -2633,28 +2943,39 @@ ${ocrText}
         const endedPromise = new Promise(resolve => {
           resolveEnded = resolve;
         });
-        const onEnded = () => {
+        const onEnded = event => {
+          if (event?.target && event.target !== media) return;
+          const currentMedia = AiWorkspace.getMedia();
+          if (currentMedia && currentMedia !== media) return;
+          if (!currentMedia && media.isConnected === false) return;
           playbackState.completed = true;
           resolveEnded(true);
+        };
+        const trackCurrentMedia = nextMedia => {
+          if (!nextMedia || nextMedia === media) return;
+          media.removeEventListener('ended', onEnded);
+          media = nextMedia;
+          // 新媒体是新的一段播放，从它当前的进度重新计时，避免沿用旧媒体已播放时间
+          startTime = Number(media.currentTime || 0);
+          media.addEventListener('ended', onEnded);
         };
         media.addEventListener('ended', onEnded);
         const done = await Promise.race([
           endedPromise,
           Utils.poll(() => {
             if (playbackState.completed) return true;
-            const currentMedia = AiWorkspace.getMedia();
-            if (currentMedia) media = currentMedia;
+            trackCurrentMedia(AiWorkspace.getMedia());
             if (AiWorkspace.isPlayerDone(media, { startTime, minPlayedDelta: 3 })) {
               playbackState.completed = true;
               return true;
             }
             return false;
-          }, { interval: 1000, timeout: await Utils.getDDL() })
+          }, { interval: 1000, timeout: await Utils.getDDL(), shouldStop: () => !this.isActive() })
         ]);
         media.removeEventListener('ended', onEnded);
         playbackState.completed = true;
         if (!done) {
-          if (!Session.isStopped()) panel.log('等待播放完成超时，停止当前轮次');
+          if (this.isActive()) panel.log('等待播放完成超时，停止当前轮次');
           return false;
         }
       } finally {
@@ -2686,13 +3007,13 @@ ${ocrText}
         const ready = fingerprint === last;
         last = fingerprint;
         return ready;
-      }, { interval: 500, timeout });
+      }, { interval: 500, timeout, shouldStop: () => !this.isActive() });
     }
 
     // 当前题已完成（例如中途开始刷课停在已答题）才单击一次下一个未作答题号；
     // 正常提交后不调用这里，避免页面自动跳题后又多点一次
     async openNextUnansweredTab(previousFingerprint) {
-      if (Session.isStopped()) return false;
+      if (!this.isActive()) return false;
       const container = AiWorkspace.getExerciseContainer();
       const tabs = AiWorkspace.getExerciseQuestionTabs(container);
       if (!tabs.length) return false;
@@ -2705,18 +3026,22 @@ ${ocrText}
       if (!pending) return false;
       panel.log('当前题目已完成，切换到下一道未作答题目');
       await Utils.sleep(300 + Math.random() * 300);
-      await Utils.humanClick(pending);
+      if (!this.isActive()) return false;
+      const clicked = await Utils.humanClick(pending, () => !this.isActive());
+      if (!clicked || !this.isActive()) return false;
       return this.waitNextQuestion(previousFingerprint, 15000);
     }
 
     async solveExerciseQuestion(root, label = '', { fingerprint = '', cache = null } = {}) {
+      const questionName = label || '当前题目';
+      const stoppedResult = () => ({ ok: false, submitted: false, skipped: false, aiFailed: false, stopped: true, fingerprint });
       let questionRoot = AiWorkspace.getExerciseQuestionBody(root);
       if (!questionRoot) {
         panel.log('未找到题目容器，停止当前轮次');
         return { ok: false, submitted: false, skipped: false, aiFailed: false, fingerprint };
       }
       if (AiWorkspace.isExerciseAnswered(questionRoot.closest?.('.container-problem') || root)) {
-        panel.log(`${label || '当前题目'} 已完成，跳过`);
+        panel.log(questionName + ' 已完成，跳过');
         return { ok: true, submitted: false, skipped: true, aiFailed: false, fingerprint };
       }
 
@@ -2727,69 +3052,88 @@ ${ocrText}
         await Utils.poll(() => {
           const latestRoot = AiWorkspace.getExerciseContainer() || root;
           return AiWorkspace.getExerciseOptions(AiWorkspace.getExerciseQuestionBody(latestRoot)).length > 0;
-        }, { interval: 300, timeout: 2000 });
-        if (Session.isStopped()) {
-          return { ok: false, submitted: false, skipped: false, aiFailed: false, fingerprint };
-        }
+        }, { interval: 300, timeout: 2000, shouldStop: () => !this.isActive() });
+        if (!this.isActive()) return stoppedResult();
         const latestRoot = AiWorkspace.getExerciseContainer() || root;
         questionRoot = AiWorkspace.getExerciseQuestionBody(latestRoot) || questionRoot;
         options = AiWorkspace.getExerciseOptions(questionRoot);
       }
       if (!options.length) {
-        panel.log(`${label || '当前题目'} 未找到选项，跳过`);
+        panel.log(questionName + ' 未找到选项，跳过');
         return { ok: false, submitted: false, skipped: true, aiFailed: false, fingerprint };
       }
+      if (!this.isActive()) return stoppedResult();
 
       const cacheKey = AiWorkspace.normalizeText(questionRoot.innerText || '') || fingerprint;
+      const mode = Solver.resolveAnswerMode();
       let aiText = cache?.get(cacheKey) || '';
+      let questionInput = null;
       if (aiText) {
-        panel.log(`${label || '当前题目'} 命中答案缓存，跳过 AI 请求`);
-      } else {
-        const mode = Solver.resolveAnswerMode();
-        const questionInput = await Solver.prepareQuestion(questionRoot, mode);
-        if (!questionInput) {
-          panel.log(`${label || '当前题目'} ${mode === 'vision' ? '截图失败' : 'OCR 结果过短'}，跳过`);
-          return { ok: false, submitted: false, skipped: true, aiFailed: false, fingerprint };
-        }
-
-        const maxRetry = 3;
-        for (let retryCount = 0; retryCount < maxRetry && !aiText; retryCount++) {
+        panel.log(questionName + ' 命中答案缓存，跳过 AI 请求');
+      }
+      const maxRetry = 3;
+      // 把请求、解析、勾选与最终状态核验视为同一次尝试：任何一步未通过，都重新请求而非立即放弃整题
+      for (let attempt = 0; attempt < maxRetry; attempt++) {
+        if (!this.isActive()) return stoppedResult();
+        if (!aiText) {
+          if (!questionInput) {
+            questionInput = await Solver.prepareQuestion(questionRoot, mode);
+            if (!this.isActive()) return stoppedResult();
+            if (!questionInput) {
+              panel.log('⚠️ ' + questionName + ' ' + (mode === 'vision' ? '截图失败' : 'OCR 结果过短') + '，停止当前轮次');
+              return { ok: false, submitted: false, skipped: false, aiFailed: true, fingerprint };
+            }
+          }
           try {
-            if (retryCount > 0) panel.log(`${label || '当前题目'} 重试 ${retryCount}/${maxRetry - 1}`);
+            if (attempt > 0) panel.log(questionName + ' 重试 ' + attempt + '/' + (maxRetry - 1));
             panel.log('🤖 请求 AI 获取答案...');
             aiText = await Solver.askAI(questionInput, options.length);
+            if (!aiText) throw new Error('AI 返回为空');
           } catch (err) {
-            panel.log(`AI 答题失败：${err}`);
-            if (retryCount < maxRetry - 1) await Utils.sleep(3000);
+            aiText = '';
+            if (!this.isActive()) return stoppedResult();
+            panel.log('AI 答题失败：' + err);
+            if (attempt < maxRetry - 1) {
+              await Utils.sleep(3000);
+              if (!this.isActive()) return stoppedResult();
+            }
+            continue;
           }
         }
-        if (!aiText) {
-          panel.log(`⚠️ ${label || '当前题目'} 未获取到答案，跳过`);
+        if (!this.isActive()) return stoppedResult();
+        const result = await Solver.autoSelectAndSubmit(aiText, questionRoot, options, () => this.isActive());
+        if (!this.isActive() || result.stopped) return stoppedResult();
+        if (result.selected && result.submitted) {
+          // 只有勾选核验通过且已提交的答案才进入缓存，避免复用无效答案
+          cache?.set(cacheKey, aiText);
+          return {
+            ok: true,
+            submitted: true,
+            skipped: false,
+            aiFailed: false,
+            fingerprint: result.fingerprint || fingerprint
+          };
+        }
+        cache?.delete(cacheKey);
+        aiText = '';
+        if (result.selected && !result.submitted) {
+          // 选项已核验但提交按钮不可用，重试 AI 不会解决问题，直接停止当前轮次交由人工处理
+          panel.log('⚠️ ' + questionName + ' 未找到可用的提交按钮，停止当前轮次');
           return { ok: false, submitted: false, skipped: false, aiFailed: true, fingerprint };
         }
-        cache?.set(cacheKey, aiText);
+        panel.log('⚠️ ' + questionName + ' 的回答未能通过校验');
+        if (attempt < maxRetry - 1) {
+          await Utils.sleep(3000);
+          if (!this.isActive()) return stoppedResult();
+        }
       }
-      if (Session.isStopped()) {
-        return { ok: false, submitted: false, skipped: false, aiFailed: false, fingerprint };
-      }
-
-      const result = await Solver.autoSelectAndSubmit(aiText, questionRoot, options);
-      if (!result.selected) {
-        // 无法把答案映射到选项：清掉缓存，避免下次仍用同一份无效答案
-        cache?.delete(cacheKey);
-        panel.log(`⚠️ ${label || '当前题目'} 未能匹配选项，跳过`);
-        return { ok: false, submitted: false, skipped: false, aiFailed: true, fingerprint };
-      }
-      return {
-        ok: true,
-        submitted: result.submitted,
-        skipped: false,
-        aiFailed: false,
-        fingerprint: result.fingerprint || fingerprint
-      };
+      panel.log('⚠️ ' + questionName + ' 未获取到可用答案，已停止自动作答');
+      return { ok: false, submitted: false, skipped: false, aiFailed: true, fingerprint };
     }
 
     async handleExercise(route) {
+      // 作业处理失败时与旧版 V2 一致：停住当前轮次，不把未确认提交的题目当成完成去切下一个任务点
+      this.shouldStop = false;
       const featureFlags = Store.getFeatureConf();
       if (!featureFlags.autoAI) {
         panel.log('已关闭 AI 自动答题，作业将直接跳过');
@@ -2802,10 +3146,10 @@ ${ocrText}
         return true;
       }
 
-      const ready = await Utils.poll(() => Boolean(AiWorkspace.getExerciseContainer()), { interval: 500, timeout: 20000 });
-      if (Session.isStopped()) return true;
+      const ready = await Utils.poll(() => Boolean(AiWorkspace.getExerciseContainer()), { interval: 500, timeout: 20000, shouldStop: () => !this.isActive() });
+      if (!this.isActive()) return true;
       if (!ready) {
-        panel.log('未找到作业容器，停止当前轮次');
+        this.haltExercise('未找到作业容器，停止当前轮次');
         return false;
       }
 
@@ -2815,9 +3159,10 @@ ${ocrText}
       const processed = new Set();
       const maxQuestions = 100; // 防御题号不变化的异常页面导致无限作答
       let currentIndex = 0;
+      let failed = false;
 
       for (let i = 0; i < maxQuestions; i++) {
-        if (Session.isStopped()) return true;
+        if (!this.isActive()) return true;
         const currentRoot = AiWorkspace.getExerciseContainer();
         if (!currentRoot) break;
         const fingerprint = AiWorkspace.getExerciseFingerprint(currentRoot);
@@ -2835,7 +3180,7 @@ ${ocrText}
         const label = AiWorkspace.normalizeText(activeTab?.innerText || '') || `第 ${currentIndex + 1} 题`;
 
         const result = await this.solveExerciseQuestion(currentRoot, label, { fingerprint, cache: answerCache });
-        if (Session.isStopped()) return true;
+        if (!this.isActive()) return true;
         processed.add(fingerprint);
 
         const baseline = result.fingerprint || fingerprint;
@@ -2846,8 +3191,10 @@ ${ocrText}
             if (activeIndex < 0 && tabs.length) currentIndex += 1;
             continue;
           }
-          if (Session.isStopped()) return true;
+          if (!this.isActive()) return true;
           panel.log('提交后未检测到页面自动切题，已停止继续作答以避免重复切题');
+          failed = true;
+          this.haltExercise('提交后未检测到页面自动切题');
           break;
         }
         if (result.skipped) {
@@ -2860,14 +3207,23 @@ ${ocrText}
           break;
         }
         panel.log('本题未提交成功，已停止继续作答以避免重复切题');
+        failed = true;
+        this.haltExercise('本题未提交成功');
         break;
       }
-      return true;
+      return !failed;
+    }
+
+    haltExercise(reason) {
+      panel.log('⚠️ ' + reason + '，已停止自动作答并停留在当前任务点；请人工检查后重新开始');
+      this.shouldStop = true;
+      Store.clearPendingAutoStart();
+      panel.resetStartButton('开始刷课');
     }
 
     // 直接在ai-workspace页面处理课程的逻辑
     async handleNext(count) {
-      if (Session.isStopped()) return;
+      if (!this.isActive()) return;
       if (count >= this.source.length) {
         panel.log('课程刷完啦 🎉');
         panel.resetStartButton('刷完啦~');
@@ -2876,10 +3232,12 @@ ${ocrText}
       }
       this.source[count].firstChild.click();
       await Utils.sleep(2000);
+      if (!this.isActive()) return;
       await this.run(false)
     }
 
     async run(preventScreenCheckSwitch = true) {
+      if (!this.isActive()) return;
       // 仅开启一次防切屏
       if (preventScreenCheckSwitch) preventScreenCheck();
       const route = AiWorkspace.getRoute();
@@ -2901,7 +3259,8 @@ ${ocrText}
         await Utils.sleep(2000);
         ok = true;
       }
-      if (Session.isStopped()) return;
+      if (!this.isActive()) return;
+      if (this.shouldStop) return;
       if (!ok) panel.warn(Store.getFlowConf().autoSwitch ? '(该视频可能已经刷完了)，即将跳过开始下一个' : '(该视频可能已经刷完了)');
       // 继续下一个任务点/界面；关闭自动切换时停留当前页面，避免切换后抓取失败
       if (haltIfNoAutoSwitch(ok ? '当前任务点处理完成' : '当前任务点处理结束')) return;
@@ -2983,6 +3342,15 @@ ${ocrText}
     }
   }
 
-  boot();
+  // Node 单元测试导出内部模块；浏览器/油猴环境没有 CommonJS module，仍按原逻辑自动启动
+  if (typeof window === 'undefined' && typeof module === 'object' && module && module.exports) {
+    module.exports = {
+      Config, Utils, Store, Session, Solver, AiWorkspace, Player, RateUnlock, PauseGuard, PageRestore,
+      V2Runner, ProNewRunner, AiWorkspaceRunner, stopBrushing,
+      __setPanel(value) { panel = value; }
+    };
+  } else {
+    boot();
+  }
 
 })();
