@@ -973,18 +973,27 @@
   // 这里不删除页面的监听（内部数据结构不可靠），而是包装媒体元素自身的 playbackRate setter：
   // 拦截低于目标倍速的非手动回写（限速定时器/事件回调里的回写），用户手势内的手动调速放行。
   const RateUnlock = {
-    // media -> { hadOwn, origDesc }：元素级 playbackRate 包装的还原记录
+    // media -> { hadOwn, origDesc, lease }：元素级 playbackRate 包装的还原记录与当前租约
     // 用 Map 而非 WeakMap：卸载时需要枚举全部已包装元素以还原（记录体积很小，可忽略持有开销）
     installedMedia: new Map(),
+    leaseSeq: 0,
 
     // 幂等安装：同一元素重复调用不叠加包装；必须先于首次设速调用（设速后限速器就开始回写）
-    ensure(media) {
+    // 返回仅属于本次调用的释放函数（无包装时返回 null）；旧租约不能拆除后来者的新包装
+    ensure(media, { takeover = true } = {}) {
       media = media || document.querySelector('video') || document.querySelector('audio');
-      if (!media || !Store.getRateConf().ratechangeBlockEnabled) return false;
-      if (this.installedMedia.has(media)) return true;
+      if (!media || !Store.getRateConf().ratechangeBlockEnabled) return null;
+      const existing = this.installedMedia.get(media);
+      if (existing) {
+        // 被动调用（如 Player.applySpeed）不夺取已有 owner 的租约，避免返回的闭包被丢弃后无人能清理
+        if (!takeover) return null;
+        existing.lease = ++this.leaseSeq;
+        const lease = existing.lease;
+        return () => this.release(media, lease);
+      }
       const ownDesc = Object.getOwnPropertyDescriptor(media, 'playbackRate');
       const desc = ownDesc || Object.getOwnPropertyDescriptor(HTMLMediaElement.prototype, 'playbackRate');
-      if (!desc || typeof desc.get !== 'function' || typeof desc.set !== 'function') return false;
+      if (!desc || typeof desc.get !== 'function' || typeof desc.set !== 'function') return null;
       let interceptLogged = false;
       try {
         Object.defineProperty(media, 'playbackRate', {
@@ -1011,10 +1020,24 @@
         });
       } catch (e) {
         console.warn('[倍速] 倍速回写拦截安装失败：', e);
-        return false;
+        return null;
       }
-      this.installedMedia.set(media, { hadOwn: !!ownDesc, origDesc: ownDesc || null });
+      const record = { hadOwn: !!ownDesc, origDesc: ownDesc || null, lease: ++this.leaseSeq };
+      this.installedMedia.set(media, record);
       console.log(`[倍速] 倍速回写拦截已启用：低于 ${Store.getRateConf().targetRate}x 的非手动回写将被拦截`);
+      const lease = record.lease;
+      return () => this.release(media, lease);
+    },
+
+    // 仅释放匹配当前租约的包装；新会话/新 owner 接管后，旧清理调用会自然失效
+    release(media, lease) {
+      const record = this.installedMedia.get(media);
+      if (!record || record.lease !== lease) return false;
+      try {
+        if (record.hadOwn && record.origDesc) Object.defineProperty(media, 'playbackRate', record.origDesc);
+        else delete media.playbackRate;
+      } catch (_) { /* 单个还原失败不影响清理记录 */ }
+      this.installedMedia.delete(media);
       return true;
     },
 
@@ -1043,21 +1066,25 @@
   // 不采用“检测到暂停再自动播放”（会与页面的暂停逻辑互相打架），而是包装 pause 方法：
   // 刷课进行中直接吞掉暂停动作；停止刷课/视频结束/临近结尾/任务完成时放行真实暂停。
   const PauseGuard = {
-    // media -> { hadOwn, origPause, allowPause }：元素级 pause 包装的还原记录与放行判定
+    // media -> { hadOwn, origPause, allowPause, lease }：元素级 pause 包装的还原记录、放行判定与当前租约
     // 用 Map 而非 WeakMap：卸载时需要枚举全部已包装元素以还原（记录体积很小，可忽略持有开销）
     installed: new Map(),
+    leaseSeq: 0,
 
     // 幂等安装：同一元素重复调用不叠加包装，仅更新放行判定（随任务轮换更新 shouldResume）
+    // 返回仅属于本次安装/更新的释放函数（无有效 pause 时返回 null），避免旧任务清理误拆新任务的包装
     install(media, allowPause = () => true) {
-      if (!media) return false;
+      if (!media) return null;
       const record = this.installed.get(media);
       if (record) {
         record.allowPause = allowPause;
-        return true;
+        record.lease = ++this.leaseSeq;
+        const lease = record.lease;
+        return () => this.release(media, lease);
       }
       const hadOwn = Object.prototype.hasOwnProperty.call(media, 'pause');
       const origPause = media.pause;
-      if (typeof origPause !== 'function') return false;
+      if (typeof origPause !== 'function') return null;
       let interceptLogged = false;
       try {
         media.pause = function () {
@@ -1071,9 +1098,19 @@
         };
       } catch (e) {
         console.warn('[暂停] 暂停拦截安装失败：', e);
-        return false;
+        return null;
       }
-      this.installed.set(media, { hadOwn, origPause, allowPause });
+      const saved = { hadOwn, origPause, allowPause, lease: ++this.leaseSeq };
+      this.installed.set(media, saved);
+      const lease = saved.lease;
+      return () => this.release(media, lease);
+    },
+
+    // 只有仍持有当前租约的 owner 才能还原包装；被后来者接管时旧清理函数为空操作
+    release(media, lease) {
+      const record = this.installed.get(media);
+      if (!record || record.lease !== lease) return false;
+      this.uninstall(media);
       return true;
     },
 
@@ -1164,7 +1201,7 @@
       const target = media || document.querySelector('video') || document.querySelector('audio');
       if (!target) return;
       // 倍速回写拦截必须先于首次设速安装：设速后限速器就会开始回写
-      RateUnlock.ensure(target);
+      RateUnlock.ensure(target, { takeover: false });
       // 记录原值，停止刷课时还原
       PageRestore.snapshotMedia(target);
       if (autoplay) {
@@ -1191,19 +1228,26 @@
     mute() {
       if (Session.isStopped()) return;
       const muteBtn = document.querySelector('#video-box > div > xt-wrap > xt-controls > xt-inner > xt-volumebutton > xt-icon');
-      if (muteBtn) muteBtn.click();
       const video = document.querySelector('video');
-      if (video) {
-        PageRestore.snapshotMedia(video);
-        video.volume = 0;
+      if (!video) {
+        // 找不到媒体元素时保留旧兜底：尝试原生按钮；正常路径必须能拍到原始状态再操作
+        if (muteBtn) muteBtn.click();
+        return;
       }
+      // 先记录原始状态，再触碰原生按钮：按钮会同步切换 muted，旧顺序会把改后的值当成原值
+      PageRestore.snapshotMedia(video);
+      // 原生按钮是 toggle，只在当前未静音时点一次；重复调用走幂等直设，避免又把静音解除
+      if (muteBtn && !video.muted) muteBtn.click();
+      if (Session.isStopped()) return;
+      video.muted = true;
+      video.volume = 0;
     },
     // 暂停拦截：刷课期间把 pause 替换为空方法，而非“检测到暂停再自动播放”（后者会与页面暂停互相打架）
     // 停止刷课/视频结束/临近结尾/任务完成时放行真实暂停
     blockPause(media, shouldResume = () => true) {
       if (!media) return () => { };
       const allowPause = () => Session.isStopped() || media.ended || this.isNearEnd(media) || !shouldResume();
-      PauseGuard.install(media, allowPause);
+      const releasePause = PauseGuard.install(media, allowPause);
       // 启动播放（仅需一次；之后页面的暂停动作直接被拦截，无需反复检测恢复）
       let retryTimer = 0;
       const startPlay = () => {
@@ -1217,7 +1261,7 @@
       startPlay();
       return () => {
         clearTimeout(retryTimer);
-        PauseGuard.uninstall(media);
+        releasePause?.();
       };
     },
     waitForEnd(media, timeout = 0, shouldAbort = () => Session.isStopped()) {
@@ -1300,23 +1344,41 @@
       return Boolean(playedDelta >= minPlayedDelta && current && total && current === total);
     },
     keepAlive(shouldResume = () => true) {
-      let lastMedia = null;
+      // 仅记录当前被本保活持有租约的媒体；旧媒体在切换时主动释放，停止时仅释放自己的租约
+      const adopted = new Map();
+      const releaseMedia = media => {
+        const leases = adopted.get(media);
+        if (!leases) return;
+        adopted.delete(media);
+        leases.releasePause?.();
+        leases.releaseRate?.();
+      };
+      const releaseAll = () => {
+        for (const media of [...adopted.keys()]) releaseMedia(media);
+      };
       const tick = () => {
         if (!shouldResume() || Session.isStopped()) return;
         const media = this.getMedia();
         if (!media) return;
-        if (lastMedia !== media) {
-          lastMedia = media;
-          // 暂停拦截随媒体更换迁移：pause 被替换为空方法，无需“检测到暂停再自动播放”
-          PauseGuard.install(media, () => Session.isStopped() || media.ended || Player.isNearEnd(media) || !shouldResume());
+        const isNewMedia = !adopted.has(media);
+        if (isNewMedia) {
+          // 播放器重建/切换媒体时先归还上一媒体的包装，避免 PauseGuard 与 RateUnlock 记录残留
+          releaseAll();
+          adopted.set(media, { releasePause: null, releaseRate: null });
         }
-        // 记录原值，停止刷课时还原
+        const leases = adopted.get(media);
+        // 新接管时安装/接管包装；已接管的包装若被“保存设置/手动还原”卸载，则下一拍自动补装
+        if (isNewMedia || !PauseGuard.installed.has(media)) {
+          leases.releasePause = PauseGuard.install(media, () => Session.isStopped() || media.ended || Player.isNearEnd(media) || !shouldResume());
+        }
+        if (isNewMedia || !RateUnlock.installedMedia.has(media)) {
+          leases.releaseRate = RateUnlock.ensure(media);
+        }
+        // 仅首次接管该媒体时记录原值，停止刷课时统一还原
         PageRestore.snapshotMedia(media);
         media.muted = true;
         media.defaultMuted = true;
         media.volume = 0;
-        // 解锁包装随媒体更换迁移（幂等，重复调用无副作用）
-        RateUnlock.ensure(media);
         // 倍速保活：定时恢复被页面重置的倍速，受“倍速保活”与“直设媒体倍速”双开关控制
         const rateConf = Store.getRateConf();
         if (rateConf.keepAliveEnabled && rateConf.directSetEnabled) {
@@ -1329,9 +1391,9 @@
       tick();
       return () => {
         clearInterval(timer);
-        if (lastMedia) PauseGuard.uninstall(lastMedia);
         document.removeEventListener('visibilitychange', tick);
         window.removeEventListener('focus', tick);
+        releaseAll();
       };
     },
     getActiveLeafTitle() {

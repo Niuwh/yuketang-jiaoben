@@ -28,12 +28,12 @@ UI 面板实例 `panel` 为全局单例，各模块直接引用，不逐层传�
 ### 视频倍速（Player.applySpeed、RateUnlock、AiWorkspace.keepAlive）
 
 - `Player.applySpeed(media, autoplay)`：接管媒体并设速——按钮路径改写 xt 播放器速度按钮（`data-speed`/`keyt` + 模拟 mousemove + click）或直设 `playbackRate`；`autoplay` 为真时先启动播放并静音。
-- `RateUnlock.ensure`：包装媒体元素的 `playbackRate` setter，拦截低于目标倍速的非手动回写（雨课堂 xt 播放器限速定时器的回写）；`isUserGesture` 放行用户手动调速；`uninstallAll` 还原。
-- `AiWorkspace.keepAlive`：播放期间定时维持静音与倍速（倍速保活），媒体更换时迁移暂停拦截与倍速拦截。
+- `RateUnlock.ensure`：包装媒体元素的 `playbackRate` setter，拦截低于目标倍速的非手动回写（雨课堂 xt 播放器限速定时器的回写）；`isUserGesture` 放行用户手动调速；每次安装/接管会更新 `lease` 并返回只释放当次租约的闭包，旧清理调用不会误拆后来者的包装；`uninstallAll` 还原全部。
+- `AiWorkspace.keepAlive`：播放期间定时维持静音与倍速（倍速保活）；接管新媒体的同时先释放上一媒体的 `PauseGuard` 与 `RateUnlock` 租约，停止时只释放自己的当前租约；若当前媒体的包装被保存设置/手动还原卸载，下一拍会检测并补装。`PageRestore` 的媒体快照保留到停止刷课时统一还原。
 
 ### 防暂停与防切屏（Player.blockPause、PauseGuard、preventScreenCheck）
 
-- `PauseGuard.install`：把媒体的 `pause` 替换为空方法，刷课期间吞掉页面的暂停动作，避免"页面暂停→脚本恢复"互相打架；放行判定（停止刷课/视频结束/临近结尾/任务完成）随任务安装，`uninstall`/`uninstallAll` 还原。
+- `PauseGuard.install`：把媒体的 `pause` 替换为空方法，刷课期间吞掉页面的暂停动作，避免"页面暂停→脚本恢复"互相打架；放行判定（停止刷课/视频结束/临近结尾/任务完成）随任务安装，并返回带 `lease` 的定向释放闭包；旧任务清理只释放自己的租约，`uninstall`/`uninstallAll` 可显式强制还原。
 - `Player.blockPause`：安装暂停拦截并一次性启动播放（仅在 `play()` 被拒时重试），返回清理函数。
 - `preventScreenCheck`：拦截 `visibilitychange`/`blur`/`pagehide` 监听并伪造页面前台状态，阻断切屏引发的惩罚性暂停；还原入口登记在 `PageRestore.screenCheckUndo`。
 
@@ -63,7 +63,7 @@ UI 面板实例 `panel` 为全局单例，各模块直接引用，不逐层传�
 
 - `Utils`：`sleep`/`poll`/`safeJSONParse`/`isProgressDone`/`getCurrentClassroomId`/`returnUrl`/`isSupportedLearningPage`/`waitForMountTarget`/`getDDL`/`dismissPopups`。
 - `AiWorkspace`：路由解析（`getRoute`）、媒体选取（`getMedia`）、播放完成判定（`isPlayerDone`）、作业定位（`getExerciseContainer`/`getExerciseQuestionBody`/`getExerciseQuestionTabs`/`isExerciseAnswered`/`getExerciseOptions`/`getExerciseFingerprint`/`confirmSubmitDialog`）、可见性与文本规范化（`isVisibleElement`/`normalizeText`）。
-- `Player`：`isNearEnd`/`mute`/`waitForEnd`。
+- `Player`：`isNearEnd`/`mute`（先快照原始状态，再仅在未静音时单击一次原生 toggle 按钮，并用 `muted = true`、`volume = 0` 幂等保底；重复调用不会解除静音）/`waitForEnd`。
 
 ### 启动与会话控制（boot、start、stopBrushing）
 

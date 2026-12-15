@@ -6,6 +6,6 @@
   "license": "GPL-3.0-only",
   "scripts": {
     "check": "node --check yuketang.js",
-    "test": "node tests/ai-request.test.mjs && node tests/answer.test.mjs && node tests/exercise.test.mjs"
+    "test": "node tests/ai-request.test.mjs && node tests/answer.test.mjs && node tests/player.test.mjs && node tests/exercise.test.mjs"
   }
 }

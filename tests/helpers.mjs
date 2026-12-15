@@ -36,6 +36,7 @@ export function createPatchRegistry() {
 }
 
 export function setupBase(registry) {
+  try { api.PageRestore.restoreAll(); } catch (_) { }
   const storage = new MemoryStorage();
   registry.patch(globalThis, 'localStorage', storage);
   api.Solver.activeRequests.clear();
@@ -54,6 +55,7 @@ export function setupBase(registry) {
 }
 
 export function teardownBase(registry) {
+  try { api.PageRestore.restoreAll(); } catch (_) { }
   try { api.Solver.abortActiveRequests(); } catch (_) { }
   api.__setPanel(undefined);
   registry.restore();
